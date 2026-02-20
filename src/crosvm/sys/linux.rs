@@ -2791,14 +2791,14 @@ fn add_hotplug_net(
 fn handle_hotplug_net_command(
     net_cmd: NetControlCommand,
     linux: &mut RunnableLinuxVm,
-    sys_allocator: &mut SystemAllocator,
+    sys_allocator: &Mutex<SystemAllocator>,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     hotplug_manager: &mut PciHotPlugManager,
 ) -> VmResponse {
     match net_cmd {
         NetControlCommand::AddTap(tap_name) => handle_hotplug_net_add(
             linux,
-            sys_allocator,
+            &mut sys_allocator.lock(),
             add_control_tube,
             hotplug_manager,
             &tap_name,
@@ -2846,7 +2846,7 @@ fn handle_hotplug_net_add(
 #[cfg(feature = "pci-hotplug")]
 fn handle_hotplug_device_remove(
     linux: &mut RunnableLinuxVm,
-    sys_allocator: &mut SystemAllocator,
+    sys_allocator: &Mutex<SystemAllocator>,
     hotplug_manager: &mut PciHotPlugManager,
     bus: u8,
 ) -> VmResponse {
@@ -2860,14 +2860,14 @@ fn handle_hotplug_device_remove(
 fn handle_hotplug_block_command(
     block_cmd: vm_control::BlockControlCommand,
     linux: &mut RunnableLinuxVm,
-    sys_allocator: &mut SystemAllocator,
+    sys_allocator: &Mutex<SystemAllocator>,
     add_control_tube: &mut impl FnMut(AnyControlTube),
     hotplug_manager: &mut PciHotPlugManager,
 ) -> VmResponse {
     match block_cmd {
         vm_control::BlockControlCommand::AddBlock { path, read_only } => handle_hotplug_block_add(
             linux,
-            sys_allocator,
+            &mut sys_allocator.lock(),
             add_control_tube,
             hotplug_manager,
             &path,
@@ -3331,7 +3331,7 @@ fn process_vm_request(
                 handle_hotplug_net_command(
                     net_cmd,
                     state.linux,
-                    &mut state.sys_allocator.lock(),
+                    state.sys_allocator,
                     &mut add_control_tube,
                     hotplug_manager,
                 )
@@ -3345,7 +3345,7 @@ fn process_vm_request(
                 handle_hotplug_block_command(
                     block_cmd,
                     state.linux,
-                    &mut state.sys_allocator.lock(),
+                    state.sys_allocator,
                     &mut add_control_tube,
                     hotplug_manager,
                 )
