@@ -281,7 +281,7 @@ gdb = [
 net = ["devices/net", "device_virtio_net", "net_util", "vhost"]
 
 ## Enables PCI hotplug. Only available on Linux, and currently only for x86/x86-64.
-pci-hotplug = ["devices/pci-hotplug", "device_virtio_net?/pci-hotplug", "vm_control/pci-hotplug"]
+pci-hotplug = ["devices/pci-hotplug", "device_virtio_block/pci-hotplug", "device_virtio_net?/pci-hotplug", "vm_control/pci-hotplug"]
 
 ## Enables virtio-pvclock. Currently only available for x86-64 and aarch64.
 pvclock = ["devices/pvclock"]

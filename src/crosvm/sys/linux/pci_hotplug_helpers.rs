@@ -9,7 +9,10 @@
 use anyhow::Context;
 use anyhow::Result;
 use base::RawDescriptor;
+use device_virtio_block::BlockAsync;
+use device_virtio_block::BlockPciHotplugResourceCarrier;
 use device_virtio_net::NetPciHotplugResourceCarrier;
+use devices::virtio;
 use devices::HotPluggable;
 use devices::IntxParameter;
 use devices::IrqLevelEvent;
@@ -31,6 +34,8 @@ use vm_memory::GuestMemory;
 pub enum PciHotplugResourceCarrier {
     /// virtio-net device.
     VirtioNet(NetPciHotplugResourceCarrier),
+    /// virtio-block device.
+    VirtioBlock(BlockPciHotplugResourceCarrier),
 }
 
 impl PciHotplugResourceCarrier {
@@ -39,6 +44,7 @@ impl PciHotplugResourceCarrier {
     pub fn debug_label(&self) -> String {
         match self {
             PciHotplugResourceCarrier::VirtioNet(c) => c.debug_label(),
+            PciHotplugResourceCarrier::VirtioBlock(c) => c.debug_label(),
         }
     }
 
@@ -48,6 +54,7 @@ impl PciHotplugResourceCarrier {
     pub fn keep_rds(&self) -> Vec<RawDescriptor> {
         match self {
             PciHotplugResourceCarrier::VirtioNet(c) => c.keep_rds(),
+            PciHotplugResourceCarrier::VirtioBlock(c) => c.keep_rds(),
         }
     }
     /// Allocate the preferred address to the device.
@@ -60,6 +67,9 @@ impl PciHotplugResourceCarrier {
             PciHotplugResourceCarrier::VirtioNet(c) => {
                 c.allocate_address(preferred_address, resources)
             }
+            PciHotplugResourceCarrier::VirtioBlock(c) => {
+                c.allocate_address(preferred_address, resources)
+            }
         }
     }
     /// Assign a legacy PCI IRQ to this device.
@@ -68,6 +78,7 @@ impl PciHotplugResourceCarrier {
     pub fn assign_irq(&mut self, irq_evt: IrqLevelEvent, pin: PciInterruptPin, irq_num: u32) {
         match self {
             PciHotplugResourceCarrier::VirtioNet(c) => c.assign_irq(irq_evt, pin, irq_num),
+            PciHotplugResourceCarrier::VirtioBlock(c) => c.assign_irq(irq_evt, pin, irq_num),
         }
     }
 }
@@ -114,6 +125,60 @@ pub fn build_hotplug_net_device(
     Ok(Box::new(virtio_pci_device))
 }
 
+/// Builds HotPlugPci from BlockPciHotplugResourceCarrier and BlockLocalParameters.
+pub fn build_hotplug_block_device(
+    block_carrier: BlockPciHotplugResourceCarrier,
+    local_parameters: BlockLocalParameters,
+) -> Result<Box<dyn HotPluggable>> {
+    let pci_address = block_carrier
+        .pci_address
+        .context("PCI address not allocated")?;
+    let disk_image = block_carrier
+        .disk_option
+        .open()
+        .context("open disk image")?;
+    let base_features = virtio::base_features(local_parameters.protection_type);
+    let virtio_device = Box::new(
+        BlockAsync::new(
+            base_features,
+            disk_image,
+            &block_carrier.disk_option,
+            None, // control_tube
+            None, // queue_size
+            None, // num_queues
+        )
+        .context("create block device")?,
+    );
+    let mut virtio_pci_device = VirtioPciDevice::new(
+        local_parameters.guest_memory,
+        virtio_device,
+        block_carrier.msi_device_tube,
+        true,
+        None,
+        block_carrier.ioevent_vm_memory_client,
+        block_carrier.vm_control_tube,
+    )
+    .context("create virtio PCI device")?;
+    virtio_pci_device
+        .set_pci_address(pci_address)
+        .context("set PCI address")?;
+    virtio_pci_device
+        .configure_io_bars()
+        .context("configure IO BAR")?;
+    virtio_pci_device
+        .configure_device_bars()
+        .context("configure device BAR")?;
+    let IntxParameter {
+        irq_evt,
+        irq_num,
+        pin,
+    } = block_carrier
+        .intx_parameter
+        .context("Missing INTx parameter.")?;
+    virtio_pci_device.assign_irq(irq_evt, pin, irq_num);
+    Ok(Box::new(virtio_pci_device))
+}
+
 /// Additional parameters required on the destination process to configure net VirtioPciDevice.
 pub struct NetLocalParameters {
     guest_memory: GuestMemory,
@@ -122,6 +187,22 @@ pub struct NetLocalParameters {
 
 impl NetLocalParameters {
     /// Constructs NetLocalParameters.
+    pub fn new(guest_memory: GuestMemory, protection_type: ProtectionType) -> Self {
+        Self {
+            guest_memory,
+            protection_type,
+        }
+    }
+}
+
+/// Additional parameters required on the destination process to configure block VirtioPciDevice.
+pub struct BlockLocalParameters {
+    guest_memory: GuestMemory,
+    protection_type: ProtectionType,
+}
+
+impl BlockLocalParameters {
+    /// Constructs BlockLocalParameters.
     pub fn new(guest_memory: GuestMemory, protection_type: ProtectionType) -> Self {
         Self {
             guest_memory,

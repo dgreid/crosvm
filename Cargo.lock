@@ -1067,6 +1067,7 @@ dependencies = [
  "minijail",
  "proc_init",
  "remain",
+ "resources",
  "serde",
  "serde_json",
  "serde_keyvalue",

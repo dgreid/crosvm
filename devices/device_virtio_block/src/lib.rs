@@ -21,10 +21,14 @@ use vm_control::AnyControlTube;
 
 pub mod asynchronous;
 mod interrupt_coalescer;
+#[cfg(feature = "pci-hotplug")]
+pub mod pci_hotplug;
 pub mod sys;
 pub mod vhost_user;
 
 pub use asynchronous::BlockAsync;
+#[cfg(feature = "pci-hotplug")]
+pub use pci_hotplug::BlockPciHotplugResourceCarrier;
 pub use vhost_user::run_block_device;
 pub use vhost_user::Options as BlockOptions;
 

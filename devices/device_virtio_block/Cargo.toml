@@ -6,6 +6,7 @@ license = "BSD-3-Clause"
 edition = "2021"
 
 [features]
+pci-hotplug = ["devices/pci-hotplug"]
 registered_events = ["devices/registered_events"]
 
 [dependencies]
@@ -22,6 +23,7 @@ futures = { version = "0.3", features = ["async-await", "std"], default-features
 hypervisor = { workspace = true }
 libc = { workspace = true }
 remain = { workspace = true }
+resources = { workspace = true }
 serde = { workspace = true, features = [ "derive", "rc" ] }
 serde_keyvalue = { workspace = true }
 snapshot = { workspace = true }
