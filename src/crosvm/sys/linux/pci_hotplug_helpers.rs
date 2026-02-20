@@ -26,6 +26,16 @@ use serde::Deserialize;
 use serde::Serialize;
 use vm_memory::GuestMemory;
 
+/// Delegates a method call to the inner carrier variant.
+macro_rules! carrier_delegate {
+    ($self:ident, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            PciHotplugResourceCarrier::VirtioNet(c) => c.$method($($arg),*),
+            PciHotplugResourceCarrier::VirtioBlock(c) => c.$method($($arg),*),
+        }
+    }
+}
+
 /// A PciHotplugResourceCarrier moves resources for PCI device across process boundary.
 ///
 /// PciHotplugResourceCarrier can be sent across processes using De/Serialize. All the variants
@@ -42,20 +52,14 @@ impl PciHotplugResourceCarrier {
     /// Returns debug label for the target device.
     #[allow(dead_code)]
     pub fn debug_label(&self) -> String {
-        match self {
-            PciHotplugResourceCarrier::VirtioNet(c) => c.debug_label(),
-            PciHotplugResourceCarrier::VirtioBlock(c) => c.debug_label(),
-        }
+        carrier_delegate!(self, debug_label)
     }
 
     /// A vector of device-specific file descriptors that must be kept open
     /// after jailing. Must be called before the process is jailed.
     #[allow(dead_code)]
     pub fn keep_rds(&self) -> Vec<RawDescriptor> {
-        match self {
-            PciHotplugResourceCarrier::VirtioNet(c) => c.keep_rds(),
-            PciHotplugResourceCarrier::VirtioBlock(c) => c.keep_rds(),
-        }
+        carrier_delegate!(self, keep_rds)
     }
     /// Allocate the preferred address to the device.
     pub fn allocate_address(
@@ -63,23 +67,13 @@ impl PciHotplugResourceCarrier {
         preferred_address: PciAddress,
         resources: &mut resources::SystemAllocator,
     ) -> std::result::Result<(), PciDeviceError> {
-        match self {
-            PciHotplugResourceCarrier::VirtioNet(c) => {
-                c.allocate_address(preferred_address, resources)
-            }
-            PciHotplugResourceCarrier::VirtioBlock(c) => {
-                c.allocate_address(preferred_address, resources)
-            }
-        }
+        carrier_delegate!(self, allocate_address, preferred_address, resources)
     }
     /// Assign a legacy PCI IRQ to this device.
     /// The device may write to `irq_evt` to trigger an interrupt.
     /// When `irq_resample_evt` is signaled, the device should re-assert `irq_evt` if necessary.
     pub fn assign_irq(&mut self, irq_evt: IrqLevelEvent, pin: PciInterruptPin, irq_num: u32) {
-        match self {
-            PciHotplugResourceCarrier::VirtioNet(c) => c.assign_irq(irq_evt, pin, irq_num),
-            PciHotplugResourceCarrier::VirtioBlock(c) => c.assign_irq(irq_evt, pin, irq_num),
-        }
+        carrier_delegate!(self, assign_irq, irq_evt, pin, irq_num)
     }
 }
 
