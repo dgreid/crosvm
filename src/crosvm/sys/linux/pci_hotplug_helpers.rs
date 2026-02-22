@@ -6,6 +6,8 @@
 
 #![deny(missing_docs)]
 
+use std::os::unix::net::UnixStream;
+
 use anyhow::Context;
 use anyhow::Result;
 use base::RawDescriptor;
@@ -13,6 +15,7 @@ use device_virtio_block::BlockAsync;
 use device_virtio_block::BlockPciHotplugResourceCarrier;
 use device_virtio_net::NetPciHotplugResourceCarrier;
 use devices::virtio;
+use devices::virtio::VhostUserFrontend;
 use devices::HotPluggable;
 use devices::IntxParameter;
 use devices::IrqLevelEvent;
@@ -20,6 +23,7 @@ use devices::PciAddress;
 use devices::PciDevice;
 use devices::PciDeviceError;
 use devices::PciInterruptPin;
+use devices::VhostUserBlockResourceCarrier;
 use devices::VirtioPciDevice;
 use hypervisor::ProtectionType;
 use serde::Deserialize;
@@ -32,6 +36,7 @@ macro_rules! carrier_delegate {
         match $self {
             PciHotplugResourceCarrier::VirtioNet(c) => c.$method($($arg),*),
             PciHotplugResourceCarrier::VirtioBlock(c) => c.$method($($arg),*),
+            PciHotplugResourceCarrier::VhostUserBlock(c) => c.$method($($arg),*),
         }
     }
 }
@@ -46,6 +51,8 @@ pub enum PciHotplugResourceCarrier {
     VirtioNet(NetPciHotplugResourceCarrier),
     /// virtio-block device.
     VirtioBlock(BlockPciHotplugResourceCarrier),
+    /// vhost-user-block device.
+    VhostUserBlock(VhostUserBlockResourceCarrier),
 }
 
 impl PciHotplugResourceCarrier {
@@ -203,4 +210,72 @@ impl BlockLocalParameters {
             protection_type,
         }
     }
+}
+
+/// Additional parameters required on the destination process to configure vhost-user-block
+/// VirtioPciDevice.
+pub struct VhostUserBlockLocalParameters {
+    guest_memory: GuestMemory,
+    protection_type: ProtectionType,
+}
+
+impl VhostUserBlockLocalParameters {
+    /// Constructs VhostUserBlockLocalParameters.
+    pub fn new(guest_memory: GuestMemory, protection_type: ProtectionType) -> Self {
+        Self {
+            guest_memory,
+            protection_type,
+        }
+    }
+}
+
+/// Builds HotPlugPci from VhostUserBlockResourceCarrier and VhostUserBlockLocalParameters.
+pub fn build_hotplug_vhost_user_block_device(
+    carrier: VhostUserBlockResourceCarrier,
+    local_parameters: VhostUserBlockLocalParameters,
+) -> Result<Box<dyn HotPluggable>> {
+    let pci_address = carrier.pci_address.context("PCI address not allocated")?;
+    let connection: vmm_vhost::Connection = UnixStream::connect(&carrier.socket_path)
+        .context("connect to vhost-user socket")?
+        .try_into()
+        .context("failed to construct Connection from UnixStream")?;
+    let base_features = virtio::base_features(local_parameters.protection_type);
+    let virtio_device = Box::new(
+        VhostUserFrontend::new(
+            virtio::DeviceType::Block,
+            base_features,
+            connection,
+            carrier.vm_evt_wrtube,
+            carrier.max_queue_size,
+            Some(pci_address),
+            /* is_remote_backend= */ true,
+        )
+        .context("create vhost-user frontend")?,
+    );
+    let mut virtio_pci_device = VirtioPciDevice::new(
+        local_parameters.guest_memory,
+        virtio_device,
+        carrier.msi_device_tube,
+        true,
+        None,
+        carrier.ioevent_vm_memory_client,
+        carrier.vm_control_tube,
+    )
+    .context("create virtio PCI device")?;
+    virtio_pci_device
+        .set_pci_address(pci_address)
+        .context("set PCI address")?;
+    virtio_pci_device
+        .configure_io_bars()
+        .context("configure IO BAR")?;
+    virtio_pci_device
+        .configure_device_bars()
+        .context("configure device BAR")?;
+    let IntxParameter {
+        irq_evt,
+        irq_num,
+        pin,
+    } = carrier.intx_parameter.context("Missing INTx parameter.")?;
+    virtio_pci_device.assign_irq(irq_evt, pin, irq_num);
+    Ok(Box::new(virtio_pci_device))
 }

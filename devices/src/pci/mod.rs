@@ -66,6 +66,8 @@ pub use self::pci_device::PreferredIrq;
 pub use self::pci_hotplug::HotPluggable;
 #[cfg(feature = "pci-hotplug")]
 pub use self::pci_hotplug::IntxParameter;
+#[cfg(feature = "pci-hotplug")]
+pub use self::pci_hotplug::VhostUserBlockResourceCarrier;
 pub use self::pci_root::PciConfigIo;
 pub use self::pci_root::PciConfigMmio;
 pub use self::pci_root::PciMmioMapper;
