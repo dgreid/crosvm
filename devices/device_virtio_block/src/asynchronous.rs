@@ -87,6 +87,7 @@ use vm_control::DiskControlResult;
 use vm_memory::GuestMemory;
 use zerocopy::IntoBytes;
 
+use crate::future_slab::FutureSlab;
 use crate::interrupt_coalescer::InterruptCoalescer;
 use crate::sys::*;
 use crate::DiskOption;
@@ -312,7 +313,7 @@ async fn handle_queue(
 ) -> Queue {
     let queue = RefCell::new(queue);
     let irq_coalescer = InterruptCoalescer::new();
-    let mut background_tasks = FuturesUnordered::new();
+    let mut background_tasks = FutureSlab::new(usize::from(queue.borrow().size()));
     let evt_future = futures::future::Either::Left(std::future::ready(Ok(0))).fuse();
     pin_mut!(evt_future);
     loop {
@@ -354,15 +355,25 @@ async fn handle_queue(
                 }
             }
         };
-        while let Some(descriptor_chain) = queue.borrow_mut().pop() {
-            background_tasks.push(process_one_chain(
-                &queue,
-                descriptor_chain,
-                &disk_state,
-                &flush_timer,
-                &flush_timer_armed,
-                &irq_coalescer,
-            ));
+
+        while !background_tasks.is_full() {
+            let Some(descriptor_chain) = queue.borrow_mut().pop() else {
+                break;
+            };
+            if background_tasks
+                .push(process_one_chain(
+                    &queue,
+                    descriptor_chain,
+                    &disk_state,
+                    &flush_timer,
+                    &flush_timer_armed,
+                    &irq_coalescer,
+                ))
+                .is_err()
+            {
+                error!("block: request slab unexpectedly full");
+                break;
+            }
         }
     }
 }
