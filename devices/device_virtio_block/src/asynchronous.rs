@@ -74,6 +74,7 @@ use disk::AsyncDisk;
 use disk::DiskFile;
 use futures::channel::mpsc;
 use futures::channel::oneshot;
+use futures::future::OptionFuture;
 use futures::pin_mut;
 use futures::stream::FuturesUnordered;
 use futures::stream::StreamExt;
@@ -106,6 +107,9 @@ const MAX_WRITE_ZEROES_SEG: u32 = 32;
 // Hard-coded to 64 KiB (in 512-byte sectors) for now,
 // but this should probably be based on cluster size for qcow.
 const DISCARD_SECTOR_ALIGNMENT: u32 = 128;
+// Maximum consecutive queue checks on completion without a kick, so immediate completions cannot
+// starve other tasks on the worker.
+const MAX_PREPOPS: u32 = 16;
 
 #[sorted]
 #[derive(ThisError, Debug)]
@@ -316,11 +320,20 @@ async fn handle_queue(
     let mut background_tasks = FutureSlab::new(usize::from(queue.borrow().size()));
     let evt_future = futures::future::Either::Left(std::future::ready(Ok(0))).fuse();
     pin_mut!(evt_future);
+    // Set when requests complete so the loop checks for new requests before waiting on a kick.
+    let mut completed = false;
+    let mut prepops = 0;
     loop {
+        // Only ready when requests completed and the prepop budget remains; otherwise terminated
+        // so `select_biased!` skips it and sleeps.
+        let mut prepop: OptionFuture<_> = (completed && prepops < MAX_PREPOPS)
+            .then(|| futures::future::ready(()))
+            .into();
+
         // Wait for the next signal from `evt` and process `background_tasks` in the meantime.
-        // Requests that are ready are finished first and then their batch is ended. The stop
-        // channel is checked before the queue event, so a guest that keeps kicking can't hold off a
-        // stop.
+        // Ready requests finish first, then the batch is completed. `stop_rx` is checked before
+        // `evt_future` so a kicking guest cannot delay stop. `prepop` comes last so a pending kick
+        // is consumed first instead of checking the queue twice.
         //
         // Interrupt the first and last completion. The first wakes the guest so it starts consuming
         // completions, and signalling only the last avoids the cost of a wake for each in the
@@ -331,7 +344,10 @@ async fn handle_queue(
         // io_uring, means we'd submit a new syscall each time (i.e. a race condition on the
         // eventfd).
         futures::select_biased! {
-            _ = background_tasks.next() => continue,
+            _ = background_tasks.next() => {
+                completed = true;
+                continue;
+            }
             _ = irq_coalescer.active() => {
                 irq_coalescer.complete(|| {
                     queue.borrow_mut().trigger_interrupt();
@@ -349,13 +365,15 @@ async fn handle_queue(
             }
             res = evt_future => {
                 evt_future.set(futures::future::Either::Right(evt.next_val()).fuse());
+                prepops = 0;
                 if let Err(e) = res {
                     error!("Failed to read the next queue event: {:#}", e);
                     continue;
                 }
             }
+            _ = prepop => prepops += 1,
         };
-
+        completed = false;
         while !background_tasks.is_full() {
             let Some(descriptor_chain) = queue.borrow_mut().pop() else {
                 break;
