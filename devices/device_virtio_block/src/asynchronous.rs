@@ -483,8 +483,8 @@ enum WorkerCmd {
     },
     // Flush any in-memory disk image state to file.
     FlushDisk {
-        // Once the disk is flushed, a `()` value will be sent back over `response_tx`.
-        response_tx: oneshot::Sender<()>,
+        // Once the disk is flushed, the result will be sent back over `response_tx`.
+        response_tx: oneshot::Sender<anyhow::Result<()>>,
     },
 }
 
@@ -623,10 +623,15 @@ async fn run_worker(
                     }
                     Some(WorkerCmd::FlushDisk{response_tx}) => {
                         let disk = disk_state.read_lock().await;
-                        if let Err(e) = disk.disk_image.flush().await {
-                            error!("failed to flush disk image: {:#}", e);
+                        let res = disk
+                            .disk_image
+                            .flush()
+                            .await
+                            .context("failed to flush disk image");
+                        if let Err(e) = &res {
+                            error!("{:#}", e);
                         }
-                        let _ = response_tx.send(());
+                        let _ = response_tx.send(res);
                     }
                 }
             }
@@ -1124,6 +1129,10 @@ impl BlockAsync {
         queue: Queue,
         _mem: GuestMemory,
     ) -> anyhow::Result<()> {
+        self.enqueue_queue(idx, queue)
+    }
+
+    fn enqueue_queue(&mut self, idx: usize, queue: Queue) -> anyhow::Result<()> {
         let (_, worker_tx) = self.start_worker(idx)?;
         worker_tx
             .unbounded_send(WorkerCmd::StartQueue { index: idx, queue })
@@ -1154,6 +1163,17 @@ impl BlockAsync {
         })?;
         self.activated_queues.remove(&idx);
         Ok(queue)
+    }
+
+    pub fn flush_disk(&mut self) -> anyhow::Result<()> {
+        for (_, (_, worker_tx)) in self.worker_threads.iter() {
+            let (response_tx, response_rx) = oneshot::channel();
+            worker_tx
+                .unbounded_send(WorkerCmd::FlushDisk { response_tx })
+                .context("worker channel closed early")?;
+            cros_async::block_on(async { response_rx.await.context("response_rx closed early")? })?;
+        }
+        Ok(())
     }
 }
 
@@ -1225,17 +1245,26 @@ impl VirtioDevice for BlockAsync {
         // Reclaim the queues from workers.
         let mut queues = BTreeMap::new();
         for index in self.activated_queues.clone() {
-            queues.insert(index, self.stop_queue(index)?);
+            match self.stop_queue(index) {
+                Ok(queue) => {
+                    queues.insert(index, queue);
+                }
+                Err(e) => {
+                    for (i, q) in queues {
+                        let _ = self.enqueue_queue(i, q);
+                    }
+                    return Err(e);
+                }
+            }
         }
         if queues.is_empty() {
             return Ok(None); // Not activated.
         }
-        if let Some((_, (_, worker_tx))) = self.worker_threads.iter().next() {
-            let (response_tx, response_rx) = oneshot::channel();
-            worker_tx
-                .unbounded_send(WorkerCmd::FlushDisk { response_tx })
-                .expect("worker channel closed early");
-            cros_async::block_on(async { response_rx.await.expect("response_rx closed early") });
+        if let Err(e) = self.flush_disk() {
+            for (i, q) in queues {
+                let _ = self.enqueue_queue(i, q);
+            }
+            return Err(e);
         }
         Ok(Some(queues))
     }

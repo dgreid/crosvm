@@ -33,6 +33,7 @@ vmm_vhost = { workspace = true }
 zerocopy = { version = "0.8.13", features = ["derive"] }
 
 [dev-dependencies]
+disk = { workspace = true, features = ["qcow"] }
 serde_json = { workspace = true }
 tempfile = "3"
 
