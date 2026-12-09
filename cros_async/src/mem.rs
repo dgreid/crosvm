@@ -150,6 +150,44 @@ pub unsafe trait BackingMemory {
     /// To implement this safely the implementor must guarantee that the backing memory can be
     /// modified out of band without affecting safety guarantees.
     fn get_volatile_slice(&self, mem_range: MemRegion) -> Result<VolatileSlice>;
+
+    /// Marks `mem_range` as dirtied by a host/kernel write. No-op for scratch buffers.
+    fn mark_dirty(&self, _mem_range: MemRegion) {}
+}
+
+/// Marks the first `len` bytes across `regions` as dirty in `mem`.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn mark_regions_dirty_prefix(
+    mem: &(dyn BackingMemory + Send + Sync),
+    regions: &[MemRegion],
+    mut len: usize,
+) {
+    for &region in regions {
+        if len == 0 {
+            break;
+        }
+        let n = region.len.min(len);
+        if n > 0 {
+            mem.mark_dirty(MemRegion {
+                offset: region.offset,
+                len: n,
+            });
+            len -= n;
+        }
+    }
+}
+
+/// Marks every non-empty region in `regions` as dirty in `mem`.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn mark_regions_dirty_all(
+    mem: &(dyn BackingMemory + Send + Sync),
+    regions: &[MemRegion],
+) {
+    for &region in regions {
+        if region.len > 0 {
+            mem.mark_dirty(region);
+        }
+    }
 }
 
 /// Wrapper to be used for passing a Vec in as backing memory for asynchronous operations.  The

@@ -24,6 +24,8 @@ use super::fd_executor;
 use super::fd_executor::EpollReactor;
 use super::fd_executor::RegisteredSource;
 use crate::common_executor::RawExecutor;
+use crate::mem::mark_regions_dirty_all;
+use crate::mem::mark_regions_dirty_prefix;
 use crate::mem::BackingMemory;
 use crate::AsyncError;
 use crate::AsyncResult;
@@ -187,10 +189,14 @@ impl<F: AsRawDescriptor> PollSource<F> {
         mem_offsets: impl IntoIterator<Item = MemRegion>,
         options: IoOptions,
     ) -> AsyncResult<usize> {
-        let mut iovecs = mem_offsets
-            .into_iter()
-            .filter_map(|mem_range| mem.get_volatile_slice(mem_range).ok())
-            .collect::<Vec<VolatileSlice>>();
+        let mut valid_regions = Vec::new();
+        let mut iovecs = Vec::new();
+        for mem_range in mem_offsets {
+            if let Ok(vslice) = mem.get_volatile_slice(mem_range) {
+                valid_regions.push(mem_range);
+                iovecs.push(vslice);
+            }
+        }
         let mut use_dontcache =
             options.dontcache && KERNEL_SUPPORTS_DONTCACHE.load(Ordering::Relaxed);
         loop {
@@ -228,7 +234,9 @@ impl<F: AsRawDescriptor> PollSource<F> {
             });
 
             if res >= 0 {
-                return Ok(res as usize);
+                let n = res as usize;
+                mark_regions_dirty_prefix(mem.as_ref(), &valid_regions, n);
+                return Ok(n);
             }
 
             let err = base::Error::last();
@@ -250,7 +258,10 @@ impl<F: AsRawDescriptor> PollSource<F> {
                         .map_err(Error::AddingWaker)?;
                     op.await.map_err(Error::Executor)?;
                 }
-                _ => return Err(Error::Read(err).into()),
+                _ => {
+                    mark_regions_dirty_all(mem.as_ref(), &valid_regions);
+                    return Err(Error::Read(err).into());
+                }
             }
         }
     }
@@ -506,5 +517,74 @@ mod tests {
         // reference to the executor because it owns a reference to the future that owns PollSource
         // (via its Runnable). The strong reference prevents the drop impl from running, which would
         // otherwise poll the future and have it return with an error.
+    }
+
+    #[test]
+    fn read_to_mem_marks_dirty_prefix() {
+        use std::io::Write;
+
+        use sync::Mutex;
+
+        use crate::mem::VecIoWrapper;
+
+        struct TrackingMem {
+            inner: VecIoWrapper,
+            dirty: Mutex<Vec<MemRegion>>,
+        }
+
+        // SAFETY: delegates `get_volatile_slice` directly to `VecIoWrapper`.
+        unsafe impl BackingMemory for TrackingMem {
+            fn get_volatile_slice(
+                &self,
+                mem_range: MemRegion,
+            ) -> crate::mem::Result<VolatileSlice> {
+                self.inner.get_volatile_slice(mem_range)
+            }
+
+            fn mark_dirty(&self, mem_range: MemRegion) {
+                self.dirty.lock().push(mem_range);
+            }
+        }
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"abcdef").unwrap();
+
+        let mem = Arc::new(TrackingMem {
+            inner: VecIoWrapper::from(vec![0u8; 4096]),
+            dirty: Mutex::new(Vec::new()),
+        });
+        let ex = RawExecutor::<EpollReactor>::new().unwrap();
+        let source = PollSource::new(file, &ex).unwrap();
+
+        let n = ex
+            .run_until(source.read_to_mem(
+                Some(0),
+                mem.clone(),
+                [
+                    MemRegion { offset: 32, len: 4 },
+                    MemRegion {
+                        offset: 128,
+                        len: 8,
+                    },
+                    MemRegion {
+                        offset: 512,
+                        len: 8,
+                    },
+                ],
+                IoOptions::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(
+            *mem.dirty.lock(),
+            vec![
+                MemRegion { offset: 32, len: 4 },
+                MemRegion {
+                    offset: 128,
+                    len: 2
+                },
+            ]
+        );
     }
 }
