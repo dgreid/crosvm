@@ -476,6 +476,13 @@ impl<S: Backend> BackendServer<S> {
             }
             Ok(FrontendReq::SET_PROTOCOL_FEATURES) => {
                 let msg = self.extract_request_body::<VhostUserU64>(&hdr, size, &buf)?;
+                if self.virtio_features == 0 {
+                    self.virtio_features =
+                        self.backend.get_features()? & !(1 << VIRTIO_F_RING_PACKED);
+                }
+                if self.protocol_features.is_empty() {
+                    self.protocol_features = self.backend.get_protocol_features()?;
+                }
                 let res = self.backend.set_protocol_features(msg.value);
                 self.acked_protocol_features = msg.value;
                 self.update_reply_ack_flag();
@@ -910,11 +917,20 @@ impl<S: Backend> AsRawDescriptor for BackendServer<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use base::INVALID_DESCRIPTOR;
 
     use super::*;
     use crate::test_backend::TestBackend;
+    use crate::test_backend::VIRTIO_FEATURES;
+    use crate::BackendClient;
     use crate::Connection;
+
+    fn handle_one<S: Backend>(server: &mut BackendServer<S>) -> Result<()> {
+        let (hdr, files) = server.recv_header()?;
+        server.process_message(hdr, files)
+    }
 
     #[test]
     fn test_backend_server_new() {
@@ -923,5 +939,31 @@ mod tests {
         let handler = BackendServer::new(p1, backend);
 
         assert!(handler.as_raw_descriptor() != INVALID_DESCRIPTOR);
+    }
+
+    #[test]
+    fn test_set_protocol_features_enables_reply_ack_without_prior_get_features() {
+        let (client_conn, server_conn) = Connection::pair().unwrap();
+        let mut server = BackendServer::new(server_conn, TestBackend::new());
+        let mut client = BackendClient::new(client_conn);
+
+        // Restoring frontends (e.g. Cloud Hypervisor) reconnect with cached feature masks and send
+        // SET_OWNER -> SET_PROTOCOL_FEATURES(REPLY_ACK) -> SET_FEATURES(NEED_REPLY) without first
+        // issuing GET_FEATURES or GET_PROTOCOL_FEATURES on the new socket.
+        let client_thread = thread::spawn(move || {
+            client.set_owner().unwrap();
+            client
+                .set_protocol_features(VhostUserProtocolFeatures::REPLY_ACK)
+                .unwrap();
+            client.set_need_reply(true);
+            client.set_features(VIRTIO_FEATURES).unwrap();
+        });
+
+        // SET_OWNER, SET_PROTOCOL_FEATURES, SET_FEATURES (must reply with ACK).
+        handle_one(&mut server).unwrap();
+        handle_one(&mut server).unwrap();
+        handle_one(&mut server).unwrap();
+
+        client_thread.join().unwrap();
     }
 }
