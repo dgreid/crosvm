@@ -76,6 +76,9 @@ use snapshot::AnySnapshot;
 use sync::Mutex;
 use thiserror::Error as ThisError;
 use vm_control::VmMemorySource;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use vm_memory::DirtyBitmap;
+use vm_memory::DirtyLog;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
 use vm_memory::MemoryRegion;
@@ -83,6 +86,7 @@ use vmm_vhost::message::VhostUserConfigFlags;
 use vmm_vhost::message::VhostUserExternalMapMsg;
 use vmm_vhost::message::VhostUserGpuMapMsg;
 use vmm_vhost::message::VhostUserInflight;
+use vmm_vhost::message::VhostUserLog;
 use vmm_vhost::message::VhostUserMMap;
 use vmm_vhost::message::VhostUserMMapFlags;
 use vmm_vhost::message::VhostUserMemoryRegion;
@@ -97,6 +101,7 @@ use vmm_vhost::Error as VhostError;
 use vmm_vhost::Frontend;
 use vmm_vhost::FrontendClient;
 use vmm_vhost::Result as VhostResult;
+use vmm_vhost::VHOST_F_LOG_ALL;
 use vmm_vhost::VHOST_USER_F_PROTOCOL_FEATURES;
 
 use crate::virtio::Interrupt;
@@ -147,6 +152,15 @@ pub trait VhostUserDevice {
 
     /// The set of protocol feature bits that this backend supports.
     fn protocol_features(&self) -> VhostUserProtocolFeatures;
+
+    /// Whether this backend supports `vhost-user` dirty-page logging (`VHOST_F_LOG_ALL` /
+    /// `VHOST_USER_PROTOCOL_F_LOG_SHMFD`).
+    fn supports_dirty_log(&self) -> bool {
+        cfg!(any(target_os = "android", target_os = "linux"))
+            && self
+                .protocol_features()
+                .contains(VhostUserProtocolFeatures::DEVICE_STATE)
+    }
 
     /// Reads this device configuration space at `offset`.
     fn read_config(&self, offset: u64, dst: &mut [u8]);
@@ -293,7 +307,9 @@ pub struct DeviceRequestHandler<T: VhostUserDevice> {
     vmm_maps: Option<Vec<MappingInfo>>,
     mem: Option<GuestMemory>,
     acked_features: u64,
+    has_acked_features: bool,
     acked_protocol_features: VhostUserProtocolFeatures,
+    dirty_log: Arc<DirtyLog>,
     backend: T,
     backend_req_connection: Option<VhostBackendReqConnection>,
     // Thread processing active device state FD.
@@ -332,7 +348,9 @@ impl<T: VhostUserDevice> DeviceRequestHandler<T> {
             vmm_maps: None,
             mem: None,
             acked_features: 0,
+            has_acked_features: false,
             acked_protocol_features: VhostUserProtocolFeatures::empty(),
+            dirty_log: Arc::new(DirtyLog::new()),
             backend,
             backend_req_connection: None,
             device_state_thread: None,
@@ -383,12 +401,20 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
     fn reset_owner(&mut self) -> VhostResult<()> {
         self.owned = false;
         self.acked_features = 0;
+        self.has_acked_features = false;
+        self.dirty_log.clear();
+        for vring in &mut self.vrings {
+            vring.queue.vring_log().disable();
+        }
         self.backend.reset();
         Ok(())
     }
 
     fn get_features(&mut self) -> VhostResult<u64> {
-        let features = self.backend.features();
+        let mut features = self.backend.features();
+        if self.backend.supports_dirty_log() {
+            features |= 1 << VHOST_F_LOG_ALL;
+        }
         Ok(features)
     }
 
@@ -397,18 +423,34 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
             return Err(VhostError::InvalidOperation);
         }
 
-        let unexpected_features = features & !self.backend.features();
+        let mut allowed_features = self.backend.features();
+        if self.backend.supports_dirty_log() {
+            allowed_features |= 1 << VHOST_F_LOG_ALL;
+        }
+        let unexpected_features = features & !allowed_features;
         if unexpected_features != 0 {
             error!("unexpected set_features {:#x}", unexpected_features);
             return Err(VhostError::InvalidParam("unexpected set_features"));
         }
 
-        if let Err(e) = self.backend.ack_features(features) {
-            error!("failed to acknowledge features 0x{:x}: {}", features, e);
-            return Err(VhostError::InvalidOperation);
+        let log_all = (features & (1 << VHOST_F_LOG_ALL)) != 0;
+        let device_features = features & !(1 << VHOST_F_LOG_ALL);
+        let prev_device_features = self.acked_features & !(1 << VHOST_F_LOG_ALL);
+
+        if !self.has_acked_features || device_features != prev_device_features {
+            if let Err(e) = self.backend.ack_features(device_features) {
+                error!(
+                    "failed to acknowledge features 0x{:x}: {}",
+                    device_features, e
+                );
+                return Err(VhostError::InvalidOperation);
+            }
         }
 
-        self.acked_features |= features;
+        self.dirty_log.set_log_all_enabled(log_all).map_err(|e| {
+            error!("failed to update dirty log state: {:#}", e);
+            VhostError::BackendInternalError
+        })?;
 
         // If VHOST_USER_F_PROTOCOL_FEATURES has not been negotiated, the ring is initialized in an
         // enabled state.
@@ -417,16 +459,25 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
         // Client must not pass data to/from the backend until ring is enabled by
         // VHOST_USER_SET_VRING_ENABLE with parameter 1, or after it has been disabled by
         // VHOST_USER_SET_VRING_ENABLE with parameter 0.
-        let vring_enabled = self.acked_features & 1 << VHOST_USER_F_PROTOCOL_FEATURES != 0;
-        for v in &mut self.vrings {
-            v.enabled = vring_enabled;
+        if !self.has_acked_features && self.all_queues_stopped() {
+            let vring_enabled = device_features & 1 << VHOST_USER_F_PROTOCOL_FEATURES != 0;
+            for v in &mut self.vrings {
+                v.enabled = vring_enabled;
+            }
         }
+
+        self.acked_features = features;
+        self.has_acked_features = true;
 
         Ok(())
     }
 
     fn get_protocol_features(&mut self) -> VhostResult<VhostUserProtocolFeatures> {
-        Ok(self.backend.protocol_features() | VhostUserProtocolFeatures::REPLY_ACK)
+        let mut features = self.backend.protocol_features() | VhostUserProtocolFeatures::REPLY_ACK;
+        if self.backend.supports_dirty_log() {
+            features |= VhostUserProtocolFeatures::LOG_SHMFD;
+        }
+        Ok(features)
     }
 
     fn set_protocol_features(&mut self, features: u64) -> VhostResult<()> {
@@ -451,6 +502,7 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
         files: Vec<File>,
     ) -> VhostResult<()> {
         let (guest_mem, vmm_maps) = VhostUserRegularOps::set_mem_table(contexts, files)?;
+        let guest_mem = guest_mem.with_dirty_log(self.dirty_log.clone());
         if self.backend.unmap_guest_memory_on_fork() {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Err(e) = guest_mem.use_dontfork() {
@@ -462,6 +514,46 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
         self.mem = Some(guest_mem);
         self.vmm_maps = Some(vmm_maps);
         Ok(())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn set_log_base(&mut self, log: &VhostUserLog, file: File) -> VhostResult<()> {
+        if !self.backend.supports_dirty_log() {
+            return Err(VhostError::InvalidOperation);
+        }
+        let bitmap =
+            DirtyBitmap::from_file(&file, log.mmap_offset, log.mmap_size).map_err(|e| {
+                error!(
+                    "failed to map dirty log bitmap (offset={:#x}, size={:#x}): {:#}",
+                    log.mmap_offset, log.mmap_size, e
+                );
+                VhostError::InvalidParam("set_log_base: invalid dirty log bitmap")
+            })?;
+        self.dirty_log.set_bitmap(bitmap).map_err(|e| {
+            error!("failed to activate dirty log bitmap: {:#}", e);
+            VhostError::BackendInternalError
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    fn set_log_base(&mut self, _log: &VhostUserLog, _file: File) -> VhostResult<()> {
+        Err(VhostError::InvalidOperation)
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn set_log_fd(&mut self, file: Option<File>) -> VhostResult<()> {
+        if !self.backend.supports_dirty_log() {
+            return Err(VhostError::InvalidOperation);
+        }
+        let event = file.map(|f| Event::from(SafeDescriptor::from(f)));
+        self.dirty_log.set_log_event(event);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    fn set_log_fd(&mut self, _file: Option<File>) -> VhostResult<()> {
+        Err(VhostError::InvalidOperation)
     }
 
     fn get_queue_num(&mut self) -> VhostResult<u64> {
@@ -482,11 +574,11 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
     fn set_vring_addr(
         &mut self,
         index: u32,
-        _flags: VhostUserVringAddrFlags,
+        flags: VhostUserVringAddrFlags,
         descriptor: u64,
         used: u64,
         available: u64,
-        _log: u64,
+        log: u64,
     ) -> VhostResult<()> {
         if index as usize >= self.vrings.len() {
             return Err(VhostError::InvalidParam(
@@ -498,14 +590,44 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
             .vmm_maps
             .as_ref()
             .ok_or(VhostError::InvalidParam("set_vring_addr: missing vmm_maps"))?;
+        let desc_gpa = vmm_va_to_gpa(vmm_maps, descriptor)?;
+        let avail_gpa = vmm_va_to_gpa(vmm_maps, available)?;
+        let used_gpa = vmm_va_to_gpa(vmm_maps, used)?;
+
+        let log_enabled = flags.contains(VhostUserVringAddrFlags::VHOST_VRING_F_LOG);
+        if log_enabled {
+            // Reject the `VRING_LOG_DISABLED` (`u64::MAX`) sentinel and any offset overflow when
+            // logging used-ring entries or avail_event.
+            if log
+                .checked_add(6 + 8 * u64::from(Queue::MAX_SIZE))
+                .is_none()
+            {
+                return Err(VhostError::InvalidParam("set_vring_addr: invalid log addr"));
+            }
+        }
+
         let vring = &mut self.vrings[index as usize];
-        vring
-            .queue
-            .set_desc_table(vmm_va_to_gpa(vmm_maps, descriptor)?);
-        vring
-            .queue
-            .set_avail_ring(vmm_va_to_gpa(vmm_maps, available)?);
-        vring.queue.set_used_ring(vmm_va_to_gpa(vmm_maps, used)?);
+        if vring.queue.ready() {
+            if vring.queue.desc_table() != desc_gpa
+                || vring.queue.avail_ring() != avail_gpa
+                || vring.queue.used_ring() != used_gpa
+            {
+                return Err(VhostError::InvalidOperation);
+            }
+        } else {
+            vring.queue.set_desc_table(desc_gpa);
+            vring.queue.set_avail_ring(avail_gpa);
+            vring.queue.set_used_ring(used_gpa);
+        }
+
+        if log_enabled {
+            vring.queue.vring_log().set(log).map_err(|e| {
+                error!("failed to enable vring dirty logging: {:#}", e);
+                VhostError::BackendInternalError
+            })?;
+        } else {
+            vring.queue.vring_log().disable();
+        }
 
         Ok(())
     }
@@ -592,7 +714,9 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
         let kick_evt = Event::from(SafeDescriptor::from(file));
 
         // Enable any virtqueue features that were negotiated (like VIRTIO_RING_F_EVENT_IDX).
-        vring.queue.ack_features(self.acked_features);
+        vring
+            .queue
+            .ack_features(self.acked_features & !(1 << VHOST_F_LOG_ALL));
         vring.queue.set_ready(true);
 
         let mem = self
@@ -765,7 +889,7 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
             VhostUserTransferDirection::Save => {
                 // Snapshot the state.
                 let snapshot = DeviceRequestHandlerSnapshot {
-                    acked_features: self.acked_features,
+                    acked_features: self.acked_features & !(1 << VHOST_F_LOG_ALL),
                     acked_protocol_features: self.acked_protocol_features.bits(),
                     backend: self.backend.snapshot().map_err(VhostError::SnapshotError)?,
                 };
@@ -811,7 +935,10 @@ impl<T: VhostUserDevice> vmm_vhost::Backend for DeviceRequestHandler<T> {
                     error!("device state load thread failed: {:#}", e);
                     VhostError::BackendInternalError
                 })?;
-                self.acked_features = snapshot.acked_features;
+                let live_log_all = self.acked_features & (1 << VHOST_F_LOG_ALL);
+                self.acked_features =
+                    (snapshot.acked_features & !(1 << VHOST_F_LOG_ALL)) | live_log_all;
+                self.has_acked_features = false;
                 self.acked_protocol_features =
                     VhostUserProtocolFeatures::from_bits(snapshot.acked_protocol_features)
                         .with_context(|| {
@@ -1038,8 +1165,10 @@ mod tests {
     pub(super) struct FakeBackend {
         avail_features: u64,
         acked_features: u64,
-        active_queues: Vec<Option<Queue>>,
+        ack_features_count: usize,
+        active_queues: Vec<Mutex<Option<Queue>>>,
         allow_backend_req: bool,
+        allow_device_state: bool,
         backend_conn: Option<VhostBackendReqConnection>,
     }
 
@@ -1052,13 +1181,17 @@ mod tests {
         const MAX_QUEUE_NUM: usize = 16;
 
         pub(super) fn new() -> Self {
-            let mut active_queues = Vec::new();
-            active_queues.resize_with(Self::MAX_QUEUE_NUM, Default::default);
+            let mut active_queues = Vec::with_capacity(Self::MAX_QUEUE_NUM);
+            for _ in 0..Self::MAX_QUEUE_NUM {
+                active_queues.push(Mutex::new(None));
+            }
             Self {
                 avail_features: 1 << VHOST_USER_F_PROTOCOL_FEATURES | 1 << VIRTIO_RING_F_EVENT_IDX,
                 acked_features: 0,
+                ack_features_count: 0,
                 active_queues,
                 allow_backend_req: false,
+                allow_device_state: true,
                 backend_conn: None,
             }
         }
@@ -1082,12 +1215,15 @@ mod tests {
                 );
             }
             self.acked_features |= value;
+            self.ack_features_count += 1;
             Ok(())
         }
 
         fn protocol_features(&self) -> VhostUserProtocolFeatures {
-            let mut features =
-                VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::DEVICE_STATE;
+            let mut features = VhostUserProtocolFeatures::CONFIG;
+            if self.allow_device_state {
+                features |= VhostUserProtocolFeatures::DEVICE_STATE;
+            }
             if self.allow_backend_req {
                 features |= VhostUserProtocolFeatures::BACKEND_REQ;
             }
@@ -1106,12 +1242,13 @@ mod tests {
             queue: Queue,
             _mem: GuestMemory,
         ) -> anyhow::Result<()> {
-            self.active_queues[idx] = Some(queue);
+            *self.active_queues[idx].lock() = Some(queue);
             Ok(())
         }
 
         fn stop_queue(&mut self, idx: usize) -> anyhow::Result<Queue> {
             Ok(self.active_queues[idx]
+                .lock()
                 .take()
                 .ok_or(Error::WorkerNotFound)?)
         }
@@ -1538,5 +1675,592 @@ mod tests {
         let (hdr, files) = handler.recv_header()?;
         assert_eq!(hdr.get_code(), Ok(expected_message_type));
         handler.process_message(hdr, files)
+    }
+
+    #[test]
+    fn test_supports_dirty_log_gating() {
+        use vmm_vhost::Backend;
+
+        let mut backend_no_state = FakeBackend::new();
+        backend_no_state.allow_device_state = false;
+        let mut handler_no_state = DeviceRequestHandler::new(backend_no_state);
+        assert!(!handler_no_state.as_ref().supports_dirty_log());
+
+        handler_no_state.set_owner().unwrap();
+        let features = handler_no_state.get_features().unwrap();
+        assert_eq!(features & (1 << VHOST_F_LOG_ALL), 0);
+        let proto_features = handler_no_state.get_protocol_features().unwrap();
+        assert!(!proto_features.contains(VhostUserProtocolFeatures::LOG_SHMFD));
+        assert!(matches!(
+            handler_no_state.set_features(features | (1 << VHOST_F_LOG_ALL)),
+            Err(VhostError::InvalidParam(_))
+        ));
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            let log_shm = SharedMemory::new("gating_log", 4096).unwrap();
+            let log_file = File::from(SafeDescriptor::from(log_shm));
+            assert!(matches!(
+                handler_no_state.set_log_base(&VhostUserLog::new(4096, 0), log_file),
+                Err(VhostError::InvalidOperation)
+            ));
+            let evt = Event::new().unwrap();
+            let evt_file = File::from(SafeDescriptor::from(evt));
+            assert!(matches!(
+                handler_no_state.set_log_fd(Some(evt_file)),
+                Err(VhostError::InvalidOperation)
+            ));
+        }
+
+        let mut handler_with_state = DeviceRequestHandler::new(FakeBackend::new());
+        let expected_supported = cfg!(any(target_os = "android", target_os = "linux"));
+        assert_eq!(
+            handler_with_state.as_ref().supports_dirty_log(),
+            expected_supported
+        );
+        assert_eq!(
+            handler_with_state.get_features().unwrap() & (1 << VHOST_F_LOG_ALL) != 0,
+            expected_supported
+        );
+        assert_eq!(
+            handler_with_state
+                .get_protocol_features()
+                .unwrap()
+                .contains(VhostUserProtocolFeatures::LOG_SHMFD),
+            expected_supported
+        );
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn test_set_vring_addr_validation() {
+        use vmm_vhost::Backend;
+
+        const MEM_SIZE: u64 = 0x10_0000;
+        const VMM_BASE: u64 = 0x1000_0000;
+        const DESC_TABLE: u64 = 0x1000;
+        const AVAIL_RING: u64 = 0x2000;
+        const USED_RING: u64 = 0x3000;
+
+        let mut handler = DeviceRequestHandler::new(FakeBackend::new());
+        handler.set_owner().unwrap();
+        let features = handler.get_features().unwrap() & !(1 << VHOST_F_LOG_ALL);
+        handler.set_features(features).unwrap();
+
+        let guest_shm = SharedMemory::new("vring_addr_guest_mem", MEM_SIZE).unwrap();
+        let region = VhostUserMemoryRegion {
+            guest_phys_addr: 0,
+            memory_size: MEM_SIZE,
+            user_addr: VMM_BASE,
+            mmap_offset: 0,
+        };
+        handler
+            .set_mem_table(&[region], vec![File::from(SafeDescriptor::from(guest_shm))])
+            .unwrap();
+
+        handler.set_vring_num(0, 16).unwrap();
+        handler
+            .set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::empty(),
+                VMM_BASE + DESC_TABLE,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                0,
+            )
+            .unwrap();
+        handler.set_vring_base(0, 0).unwrap();
+        handler
+            .set_vring_call(
+                0,
+                Some(File::from(SafeDescriptor::from(Event::new().unwrap()))),
+            )
+            .unwrap();
+        handler
+            .set_vring_kick(
+                0,
+                Some(File::from(SafeDescriptor::from(Event::new().unwrap()))),
+            )
+            .unwrap();
+
+        // Live SET_VRING_ADDR with matching addresses and valid VHOST_VRING_F_LOG succeeds.
+        handler
+            .set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::VHOST_VRING_F_LOG,
+                VMM_BASE + DESC_TABLE,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                USED_RING,
+            )
+            .unwrap();
+
+        // Live SET_VRING_ADDR with mismatched ring address on a ready queue is rejected.
+        assert!(matches!(
+            handler.set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::VHOST_VRING_F_LOG,
+                VMM_BASE + DESC_TABLE + 0x100,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                USED_RING,
+            ),
+            Err(VhostError::InvalidOperation)
+        ));
+
+        // VHOST_VRING_F_LOG with sentinel (`u64::MAX`) or overflowing log address is rejected.
+        assert!(matches!(
+            handler.set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::VHOST_VRING_F_LOG,
+                VMM_BASE + DESC_TABLE,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                u64::MAX,
+            ),
+            Err(VhostError::InvalidParam(_))
+        ));
+        assert!(matches!(
+            handler.set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::VHOST_VRING_F_LOG,
+                VMM_BASE + DESC_TABLE,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                u64::MAX - 8,
+            ),
+            Err(VhostError::InvalidParam(_))
+        ));
+
+        // Clearing VHOST_VRING_F_LOG live succeeds.
+        handler
+            .set_vring_addr(
+                0,
+                VhostUserVringAddrFlags::empty(),
+                VMM_BASE + DESC_TABLE,
+                VMM_BASE + USED_RING,
+                VMM_BASE + AVAIL_RING,
+                0,
+            )
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn test_live_dirty_log_migration_and_restore_cycle() {
+        use std::io::Read;
+        use std::time::Duration;
+
+        use base::AsRawDescriptor;
+        use base::EventWaitResult;
+        use base::MemoryMappingBuilder;
+        use data_model::Le16;
+        use data_model::Le32;
+        use data_model::Le64;
+        use virtio_sys::virtio_ring::VRING_DESC_F_WRITE;
+        use vm_memory::PagemapDirtyTracker;
+        use vm_memory::PagemapError;
+        use vm_memory::DIRTY_LOG_PAGE_SIZE;
+        use vmm_vhost::BackendClient;
+        use vmm_vhost::VhostUserMemoryRegionInfo;
+        use vmm_vhost::VringConfigData;
+
+        use crate::virtio::Desc;
+
+        const MEM_SIZE: u64 = 0x10_0000; // 1 MiB (256 x 4 KiB pages)
+        const LOG_SIZE: u64 = (MEM_SIZE / DIRTY_LOG_PAGE_SIZE).div_ceil(8);
+        const VMM_BASE: u64 = 0x1000_0000;
+        const DESC_TABLE: u64 = 0x1000;
+        const AVAIL_RING: u64 = 0x2000;
+        const USED_RING: u64 = 0x3000;
+        const QUEUE_SIZE: u16 = 16;
+        const BUF1_GPA: u64 = 0x40000;
+        const BUF1_LEN: usize = 0x1800; // spans 2 pages: 0x40000 and 0x41000
+        const BUF2_GPA: u64 = 0x50000;
+        const BUF2_LEN: usize = 0x1000;
+        const BUF3_GPA: u64 = 0x60000;
+        const BUF3_LEN: usize = 0x1000;
+
+        fn read_bitmap(shm: &SharedMemory, size: usize) -> Vec<u8> {
+            let mapping = MemoryMappingBuilder::new(size)
+                .from_shared_memory(shm)
+                .build()
+                .unwrap();
+            let mut bytes = vec![0u8; size];
+            for (idx, slot) in bytes.iter_mut().enumerate() {
+                *slot = mapping.read_obj::<u8>(idx).unwrap();
+            }
+            bytes
+        }
+
+        fn is_page_dirty(bitmap: &[u8], gpa: u64) -> bool {
+            let page = (gpa / DIRTY_LOG_PAGE_SIZE) as usize;
+            (bitmap[page / 8] & (1u8 << (page % 8))) != 0
+        }
+
+        fn make_vring_cfg(flags: u32, log_addr: Option<u64>) -> VringConfigData {
+            VringConfigData {
+                queue_size: QUEUE_SIZE,
+                flags,
+                desc_table_addr: VMM_BASE + DESC_TABLE,
+                used_ring_addr: VMM_BASE + USED_RING,
+                avail_ring_addr: VMM_BASE + AVAIL_RING,
+                log_addr,
+            }
+        }
+
+        let guest_shm = SharedMemory::new("dirty_log_guest_mem", MEM_SIZE).unwrap();
+        let log_shm_1 = SharedMemory::new("dirty_log_1", 4096).unwrap();
+        let log_shm_2 = SharedMemory::new("dirty_log_2", 4096).unwrap();
+        let log_evt = Event::new().unwrap();
+        let log_evt_wait = log_evt.try_clone().unwrap();
+
+        let guest_shm_client = guest_shm.try_clone().unwrap();
+        let log_shm_1_client = log_shm_1.try_clone().unwrap();
+        let log_shm_2_client = log_shm_2.try_clone().unwrap();
+
+        let (client_conn, server_conn) = vmm_vhost::Connection::pair().unwrap();
+        let (step_tx, step_rx) = channel::<()>();
+
+        // Phase 1: Live dirty logging, swap, stop, quiesce, and save state.
+        let (saved_state, device_features) = {
+            let client_thread = std::thread::spawn(move || {
+                let mut client = BackendClient::new(client_conn);
+                client.set_owner().unwrap();
+                let features = client.get_features().unwrap();
+                assert_ne!(features & (1 << VHOST_F_LOG_ALL), 0);
+                let proto = client.get_protocol_features().unwrap();
+                assert!(proto.contains(
+                    VhostUserProtocolFeatures::LOG_SHMFD
+                        | VhostUserProtocolFeatures::DEVICE_STATE
+                        | VhostUserProtocolFeatures::REPLY_ACK
+                ));
+                client.set_protocol_features(proto).unwrap();
+                client.set_need_reply(true);
+
+                let device_features = features & !(1 << VHOST_F_LOG_ALL);
+                client.set_features(device_features).unwrap();
+
+                let region = VhostUserMemoryRegionInfo {
+                    guest_phys_addr: 0,
+                    memory_size: MEM_SIZE,
+                    userspace_addr: VMM_BASE,
+                    mmap_offset: 0,
+                    mmap_handle: guest_shm_client.as_raw_descriptor(),
+                };
+                client.set_mem_table(&[region]).unwrap();
+
+                let call_evt = Event::new().unwrap();
+                let kick_evt = Event::new().unwrap();
+                client.set_vring_num(0, QUEUE_SIZE).unwrap();
+                client.set_vring_addr(0, &make_vring_cfg(0, None)).unwrap();
+                client.set_vring_base(0, 0).unwrap();
+                client.set_vring_call(0, &call_evt).unwrap();
+                client.set_vring_kick(0, &kick_evt).unwrap();
+                client.set_vring_enable(0, true).unwrap();
+
+                // Wait for main thread to set up descriptor chains and arm PagemapDirtyTracker.
+                step_rx.recv().unwrap();
+
+                // Start dirty logging: SET_LOG_BASE -> SET_LOG_FD -> SET_FEATURES(LOG_ALL) ->
+                // live SET_VRING_ADDR(VHOST_VRING_F_LOG).
+                let log_msg = VhostUserLog::new(LOG_SIZE, 0);
+                let reply = client
+                    .set_log_base_shmfd(&log_msg, log_shm_1_client.as_raw_descriptor())
+                    .unwrap();
+                assert_eq!(reply, log_msg);
+                client.set_log_fd(log_evt.as_raw_descriptor()).unwrap();
+                client
+                    .set_features(device_features | (1 << VHOST_F_LOG_ALL))
+                    .unwrap();
+                client
+                    .set_vring_addr(
+                        0,
+                        &make_vring_cfg(
+                            VhostUserVringAddrFlags::VHOST_VRING_F_LOG.bits(),
+                            Some(USED_RING),
+                        ),
+                    )
+                    .unwrap();
+
+                // Wait for chain 0 write to complete.
+                step_rx.recv().unwrap();
+
+                // Swap dirty bitmap to log_shm_2.
+                let reply2 = client
+                    .set_log_base_shmfd(&log_msg, log_shm_2_client.as_raw_descriptor())
+                    .unwrap();
+                assert_eq!(reply2, log_msg);
+
+                // Wait for chain 1 write to complete.
+                step_rx.recv().unwrap();
+
+                // Stop dirty logging: clear VHOST_VRING_F_LOG then clear VHOST_F_LOG_ALL.
+                client.set_vring_addr(0, &make_vring_cfg(0, None)).unwrap();
+                client.set_features(device_features).unwrap();
+
+                // Wait for chain 2 write (must NOT be logged).
+                step_rx.recv().unwrap();
+
+                // Re-enable VHOST_F_LOG_ALL before saving to prove Save masks out VHOST_F_LOG_ALL.
+                client
+                    .set_features(device_features | (1 << VHOST_F_LOG_ALL))
+                    .unwrap();
+                let vring_base = client.get_vring_base(0).unwrap();
+                assert_eq!(vring_base, 3);
+
+                let (mut read_end, write_end) = base::pipe().unwrap();
+                assert!(client
+                    .set_device_state_fd(
+                        VhostUserTransferDirection::Save,
+                        VhostUserMigrationPhase::Stopped,
+                        &write_end,
+                    )
+                    .unwrap()
+                    .is_none());
+                drop(write_end);
+                let mut saved_state = Vec::new();
+                read_end.read_to_end(&mut saved_state).unwrap();
+                client.check_device_state().unwrap();
+
+                (saved_state, device_features)
+            });
+
+            let mut req_handler =
+                BackendServer::new(server_conn, DeviceRequestHandler::new(FakeBackend::new()));
+
+            // Setup & activate queue 0.
+            handle_request(&mut req_handler, FrontendReq::SET_OWNER).unwrap();
+            handle_request(&mut req_handler, FrontendReq::GET_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::GET_PROTOCOL_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_PROTOCOL_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_FEATURES).unwrap();
+            assert_eq!(req_handler.as_ref().as_ref().ack_features_count, 1);
+            handle_request(&mut req_handler, FrontendReq::SET_MEM_TABLE).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_NUM).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_ADDR).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_BASE).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_CALL).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_KICK).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_ENABLE).unwrap();
+
+            // Populate 3 single-descriptor writable chains in guest RAM before arming the
+            // PagemapDirtyTracker so only subsequent device writes show up in the oracle.
+            let backend_mem = req_handler.as_ref().mem.as_ref().unwrap().clone();
+            let descs = [
+                (BUF1_GPA, BUF1_LEN as u32),
+                (BUF2_GPA, BUF2_LEN as u32),
+                (BUF3_GPA, BUF3_LEN as u32),
+            ];
+            for (i, (addr, len)) in descs.iter().enumerate() {
+                let desc = Desc {
+                    addr: Le64::from(*addr),
+                    len: Le32::from(*len),
+                    flags: Le16::from(VRING_DESC_F_WRITE as u16),
+                    next: Le16::from(0),
+                };
+                backend_mem
+                    .write_obj_at_addr(desc, GuestAddress(DESC_TABLE + (i as u64) * 16))
+                    .unwrap();
+                backend_mem
+                    .write_obj_at_addr(
+                        Le16::from(i as u16),
+                        GuestAddress(AVAIL_RING + 4 + (i as u64) * 2),
+                    )
+                    .unwrap();
+            }
+            backend_mem
+                .write_obj_at_addr(Le16::from(3), GuestAddress(AVAIL_RING + 2))
+                .unwrap();
+
+            let pagemap = match PagemapDirtyTracker::new(&backend_mem) {
+                Ok(tracker) => Some(tracker),
+                Err(PagemapError::Unsupported) => None,
+                Err(PagemapError::Io(e)) => panic!("PagemapDirtyTracker::new failed: {e}"),
+            };
+
+            // Release client to start dirty logging.
+            step_tx.send(()).unwrap();
+
+            handle_request(&mut req_handler, FrontendReq::SET_LOG_BASE).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_LOG_FD).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_FEATURES).unwrap();
+            assert_eq!(
+                req_handler.as_ref().as_ref().ack_features_count,
+                1,
+                "live VHOST_F_LOG_ALL toggle must not re-invoke backend.ack_features"
+            );
+            assert!(
+                req_handler.as_ref().vrings[0].enabled,
+                "live SET_FEATURES must not clobber vring.enabled"
+            );
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_ADDR).unwrap();
+
+            // Process chain 0 (writes BUF1_GPA..+0x1800 and USED_RING).
+            {
+                let mut queue_guard = req_handler.as_ref().as_ref().active_queues[0].lock();
+                let queue = queue_guard.as_mut().unwrap();
+                let mut chain = queue.pop().expect("chain 0 missing");
+                chain.writer.write_all(&vec![0xabu8; BUF1_LEN]).unwrap();
+                queue.add_used_with_bytes_written(chain, BUF1_LEN as u32);
+            }
+            assert_eq!(
+                log_evt_wait.wait_timeout(Duration::from_secs(1)).unwrap(),
+                EventWaitResult::Signaled
+            );
+
+            // Swap to log_shm_2.
+            step_tx.send(()).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_LOG_BASE).unwrap();
+
+            // Verify log_shm_1 captured payload pages + used ring and matches PagemapDirtyTracker.
+            let log1_snapshot = read_bitmap(&log_shm_1, LOG_SIZE as usize);
+            assert!(is_page_dirty(&log1_snapshot, BUF1_GPA));
+            assert!(is_page_dirty(
+                &log1_snapshot,
+                BUF1_GPA + DIRTY_LOG_PAGE_SIZE
+            ));
+            assert!(is_page_dirty(&log1_snapshot, USED_RING));
+            assert!(!is_page_dirty(&log1_snapshot, BUF2_GPA));
+
+            if let Some(tracker) = &pagemap {
+                let hw_ranges = tracker.harvest_and_rearm().unwrap();
+                assert!(
+                    !hw_ranges.is_empty(),
+                    "PagemapDirtyTracker should observe hardware writes for chain 0"
+                );
+                for range in hw_ranges {
+                    let mut gpa = range.start;
+                    while gpa < range.end {
+                        assert!(
+                            is_page_dirty(&log1_snapshot, gpa),
+                            "hardware dirty page {gpa:#x} missing from software DirtyBitmap"
+                        );
+                        gpa += DIRTY_LOG_PAGE_SIZE;
+                    }
+                }
+            }
+
+            // Process chain 1 after swap (must dirty log_shm_2 and leave log_shm_1 untouched).
+            {
+                let mut queue_guard = req_handler.as_ref().as_ref().active_queues[0].lock();
+                let queue = queue_guard.as_mut().unwrap();
+                let mut chain = queue.pop().expect("chain 1 missing");
+                chain.writer.write_all(&vec![0xcdu8; BUF2_LEN]).unwrap();
+                queue.add_used_with_bytes_written(chain, BUF2_LEN as u32);
+            }
+            assert_eq!(
+                read_bitmap(&log_shm_1, LOG_SIZE as usize),
+                log1_snapshot,
+                "post-swap write leaked into previous dirty bitmap"
+            );
+            let log2_after_chain1 = read_bitmap(&log_shm_2, LOG_SIZE as usize);
+            assert!(is_page_dirty(&log2_after_chain1, BUF2_GPA));
+            assert!(is_page_dirty(&log2_after_chain1, USED_RING));
+            assert!(!is_page_dirty(&log2_after_chain1, BUF1_GPA));
+
+            // Stop dirty logging.
+            step_tx.send(()).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_VRING_ADDR).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_FEATURES).unwrap();
+            assert_eq!(req_handler.as_ref().as_ref().ack_features_count, 1);
+            assert_eq!(
+                req_handler.as_ref().acked_features & (1 << VHOST_F_LOG_ALL),
+                0
+            );
+
+            // Process chain 2 after stopping dirty logging (must NOT dirty BUF3_GPA).
+            {
+                let mut queue_guard = req_handler.as_ref().as_ref().active_queues[0].lock();
+                let queue = queue_guard.as_mut().unwrap();
+                let mut chain = queue.pop().expect("chain 2 missing");
+                chain.writer.write_all(&vec![0xefu8; BUF3_LEN]).unwrap();
+                queue.add_used_with_bytes_written(chain, BUF3_LEN as u32);
+            }
+            let log2_after_stop = read_bitmap(&log_shm_2, LOG_SIZE as usize);
+            assert!(!is_page_dirty(&log2_after_stop, BUF3_GPA));
+
+            // Re-enable LOG_ALL, GET_VRING_BASE, and Save device state.
+            step_tx.send(()).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_FEATURES).unwrap();
+            assert_ne!(
+                req_handler.as_ref().acked_features & (1 << VHOST_F_LOG_ALL),
+                0
+            );
+            handle_request(&mut req_handler, FrontendReq::GET_VRING_BASE).unwrap();
+            assert!(req_handler.as_ref().all_queues_stopped());
+            handle_request(&mut req_handler, FrontendReq::SET_DEVICE_STATE_FD).unwrap();
+            handle_request(&mut req_handler, FrontendReq::CHECK_DEVICE_STATE).unwrap();
+
+            client_thread.join().unwrap()
+        };
+
+        // Phase 2: Restore into a fresh DeviceRequestHandler and verify:
+        // - VHOST_F_LOG_ALL was stripped on Save
+        // - Load keeps `has_acked_features == false` so post-restore SET_FEATURES invokes
+        //   `backend.ack_features`
+        // - reset_owner clears dirty-log state and feature tracking.
+        {
+            let (client_conn, server_conn) = vmm_vhost::Connection::pair().unwrap();
+            let client_thread = std::thread::spawn(move || {
+                let mut client = BackendClient::new(client_conn);
+                client.set_owner().unwrap();
+                let _ = client.get_features().unwrap();
+                let proto = client.get_protocol_features().unwrap();
+                client.set_protocol_features(proto).unwrap();
+                client.set_need_reply(true);
+
+                let (read_end, mut write_end) = base::pipe().unwrap();
+                assert!(client
+                    .set_device_state_fd(
+                        VhostUserTransferDirection::Load,
+                        VhostUserMigrationPhase::Stopped,
+                        &read_end,
+                    )
+                    .unwrap()
+                    .is_none());
+                drop(read_end);
+                write_end.write_all(&saved_state).unwrap();
+                drop(write_end);
+                client.check_device_state().unwrap();
+
+                // Post-restore SET_FEATURES with the exact restored device_features.
+                client.set_features(device_features).unwrap();
+                client.reset_owner().unwrap();
+            });
+
+            let mut req_handler =
+                BackendServer::new(server_conn, DeviceRequestHandler::new(FakeBackend::new()));
+
+            handle_request(&mut req_handler, FrontendReq::SET_OWNER).unwrap();
+            handle_request(&mut req_handler, FrontendReq::GET_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::GET_PROTOCOL_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_PROTOCOL_FEATURES).unwrap();
+            handle_request(&mut req_handler, FrontendReq::SET_DEVICE_STATE_FD).unwrap();
+            handle_request(&mut req_handler, FrontendReq::CHECK_DEVICE_STATE).unwrap();
+
+            assert_eq!(req_handler.as_ref().acked_features, device_features);
+            assert_eq!(
+                req_handler.as_ref().acked_features & (1 << VHOST_F_LOG_ALL),
+                0
+            );
+            assert!(!req_handler.as_ref().has_acked_features);
+            assert_eq!(req_handler.as_ref().as_ref().ack_features_count, 0);
+
+            handle_request(&mut req_handler, FrontendReq::SET_FEATURES).unwrap();
+            assert_eq!(
+                req_handler.as_ref().as_ref().ack_features_count,
+                1,
+                "post-restore SET_FEATURES must invoke backend.ack_features"
+            );
+            assert!(req_handler.as_ref().has_acked_features);
+
+            handle_request(&mut req_handler, FrontendReq::RESET_OWNER).unwrap();
+            assert!(!req_handler.as_ref().owned);
+            assert_eq!(req_handler.as_ref().acked_features, 0);
+            assert!(!req_handler.as_ref().has_acked_features);
+
+            client_thread.join().unwrap();
+        }
     }
 }

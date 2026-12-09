@@ -88,6 +88,11 @@ impl VhostUserDevice for ConsoleBackend {
             | VhostUserProtocolFeatures::DEVICE_STATE
     }
 
+    fn supports_dirty_log(&self) -> bool {
+        cfg!(any(target_os = "android", target_os = "linux"))
+            && self.device.console.max_queues() <= 2
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         self.device.console.read_config(offset, data);
     }
@@ -272,4 +277,31 @@ pub fn run_console_device(opts: Options) -> anyhow::Result<()> {
         BackendConnection::from_opts(opts.socket.as_deref(), opts.socket_path.as_deref(), opts.fd)?;
 
     conn.run_device(ex, device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_dirty_log_single_port_only() {
+        let params = SerialParameters {
+            type_: SerialType::Sink,
+            hardware: SerialHardware::VirtioConsole,
+            ..Default::default()
+        };
+
+        let single = ConsoleBackend {
+            device: create_vu_console_device(&params, &mut Vec::new()).unwrap(),
+        };
+        assert_eq!(
+            single.supports_dirty_log(),
+            cfg!(any(target_os = "android", target_os = "linux"))
+        );
+
+        let multi = ConsoleBackend {
+            device: create_vu_multi_port_device(&[params], &mut Vec::new()).unwrap(),
+        };
+        assert!(!multi.supports_dirty_log());
+    }
 }

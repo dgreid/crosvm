@@ -165,6 +165,10 @@ where
         VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::DEVICE_STATE
     }
 
+    fn supports_dirty_log(&self) -> bool {
+        false
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let config_space = build_config(Self::max_vq_pairs() as u16, self.mtu, None);
         virtio::copy_config(data, 0, config_space.as_bytes(), offset);

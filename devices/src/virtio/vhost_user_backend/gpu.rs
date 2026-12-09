@@ -142,6 +142,10 @@ impl VhostUserDevice for GpuBackend {
             | VhostUserProtocolFeatures::DEVICE_STATE
     }
 
+    fn supports_dirty_log(&self) -> bool {
+        false
+    }
+
     fn read_config(&self, offset: u64, dst: &mut [u8]) {
         self.gpu.borrow().read_config(offset, dst)
     }

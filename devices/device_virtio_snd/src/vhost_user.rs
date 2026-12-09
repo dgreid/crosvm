@@ -169,6 +169,10 @@ impl VhostUserDevice for SndBackend {
             | VhostUserProtocolFeatures::DEVICE_STATE
     }
 
+    fn supports_dirty_log(&self) -> bool {
+        false
+    }
+
     fn unmap_guest_memory_on_fork(&self) -> bool {
         self.unmap_guest_memory_on_fork
     }
