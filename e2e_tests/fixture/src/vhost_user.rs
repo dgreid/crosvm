@@ -12,6 +12,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 
+use anyhow::bail;
 use anyhow::Result;
 use base::test_utils::check_can_sudo;
 
@@ -127,14 +128,37 @@ impl VhostUserBackend {
             process,
         })
     }
-}
 
-impl Drop for VhostUserBackend {
-    fn drop(&mut self) {
-        let output = self.process.take().unwrap().wait_with_output().unwrap();
+    /// Checks whether the backend child process has exited without blocking.
+    pub fn try_wait(&mut self) -> Result<Option<process::ExitStatus>> {
+        Ok(self
+            .process
+            .as_mut()
+            .expect("vhost-user backend process is missing")
+            .try_wait()?)
+    }
 
+    /// Waits for the backend process to exit cleanly and returns its captured output.
+    pub fn wait_with_output(mut self) -> Result<process::Output> {
+        let output = self
+            .process
+            .take()
+            .expect("vhost-user backend process is missing")
+            .wait_with_output()?;
+        self.print_output(&output);
+        if !output.status.success() {
+            bail!(
+                "VhostUserBackend {} exited illegally: {}",
+                self.name,
+                output.status
+            );
+        }
+        Ok(output)
+    }
+
+    fn print_output(&self, output: &process::Output) {
         // Print both the crosvm's stdout/stderr to stdout so that they'll be shown when the test
-        // is failed.
+        // fails.
         println!(
             "VhostUserBackend {} stdout:\n{}",
             self.name,
@@ -145,8 +169,31 @@ impl Drop for VhostUserBackend {
             self.name,
             std::str::from_utf8(&output.stderr).unwrap()
         );
+    }
+}
 
-        if !output.status.success() {
+impl Drop for VhostUserBackend {
+    fn drop(&mut self) {
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut timed_out = false;
+        loop {
+            if process.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = process.kill();
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let output = process.wait_with_output().unwrap();
+        self.print_output(&output);
+
+        if !std::thread::panicking() && (timed_out || !output.status.success()) {
             panic!(
                 "VhostUserBackend {} exited illegally: {}",
                 self.name, output.status
