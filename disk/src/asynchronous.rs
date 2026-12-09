@@ -124,14 +124,23 @@ impl<
                 let mut size = 0;
                 for region in mem_offsets {
                     let mem_slice = mem.get_volatile_slice(region).unwrap();
-                    let bytes_read = inner_clone
-                        .read_at_volatile(mem_slice, file_offset)
-                        .map_err(Error::ReadingData)?;
-                    size += bytes_read;
-                    if bytes_read < mem_slice.size() {
-                        break;
+                    match inner_clone.read_at_volatile(mem_slice, file_offset) {
+                        Ok(bytes_read) => {
+                            mem.mark_dirty(cros_async::MemRegion {
+                                offset: region.offset,
+                                len: bytes_read,
+                            });
+                            size += bytes_read;
+                            if bytes_read < mem_slice.size() {
+                                break;
+                            }
+                            file_offset += bytes_read as u64;
+                        }
+                        Err(e) => {
+                            mem.mark_dirty(region);
+                            return Err(Error::ReadingData(e));
+                        }
                     }
-                    file_offset += bytes_read as u64;
                 }
                 Ok(size)
             })
@@ -186,5 +195,249 @@ impl<
                     .map_err(Error::WriteZeroes)
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use cros_async::MemRegion;
+    use cros_async::MemRegionIter;
+    use sync::Mutex;
+
+    use super::*;
+
+    struct TrackingMem {
+        inner: cros_async::VecIoWrapper,
+        dirty: Mutex<Vec<MemRegion>>,
+    }
+
+    // SAFETY: delegates `get_volatile_slice` directly to `VecIoWrapper`.
+    unsafe impl BackingMemory for TrackingMem {
+        fn get_volatile_slice(
+            &self,
+            mem_range: MemRegion,
+        ) -> cros_async::mem::Result<base::VolatileSlice> {
+            self.inner.get_volatile_slice(mem_range)
+        }
+
+        fn mark_dirty(&self, mem_range: MemRegion) {
+            self.dirty.lock().push(mem_range);
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestFileDisk(std::fs::File);
+
+    impl DiskGetLen for TestFileDisk {
+        fn get_len(&self) -> io::Result<u64> {
+            self.0.get_len()
+        }
+    }
+
+    impl FileSetLen for TestFileDisk {
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+    }
+
+    impl FileAllocate for TestFileDisk {
+        fn allocate(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.0.allocate(offset, len)
+        }
+    }
+
+    impl FileSync for TestFileDisk {
+        fn fsync(&self) -> io::Result<()> {
+            self.0.fsync()
+        }
+        fn fdatasync(&self) -> io::Result<()> {
+            self.0.fdatasync()
+        }
+    }
+
+    impl PunchHole for TestFileDisk {
+        fn punch_hole(&self, offset: u64, length: u64) -> io::Result<()> {
+            self.0.punch_hole(offset, length)
+        }
+    }
+
+    impl WriteZeroesAt for TestFileDisk {
+        fn write_zeroes_at(&self, offset: u64, length: usize) -> io::Result<usize> {
+            self.0.write_zeroes_at(offset, length)
+        }
+    }
+
+    impl DiskFlush for TestFileDisk {
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawDescriptors for TestFileDisk {
+        fn as_raw_descriptors(&self) -> Vec<RawDescriptor> {
+            self.0.as_raw_descriptors()
+        }
+    }
+
+    impl base::FileReadWriteAtVolatile for TestFileDisk {
+        fn read_at_volatile(&self, slice: base::VolatileSlice, offset: u64) -> io::Result<usize> {
+            self.0.read_at_volatile(slice, offset)
+        }
+
+        fn write_at_volatile(&self, slice: base::VolatileSlice, offset: u64) -> io::Result<usize> {
+            self.0.write_at_volatile(slice, offset)
+        }
+    }
+
+    impl crate::ToAsyncDisk for TestFileDisk {
+        fn to_async_disk(self: Box<Self>, ex: &Executor) -> Result<Box<dyn AsyncDisk>> {
+            Ok(Box::new(AsyncDiskFileWrapper::new(*self, ex)))
+        }
+    }
+
+    impl DiskFile for TestFileDisk {}
+
+    #[derive(Debug)]
+    struct FailingDisk;
+
+    impl DiskGetLen for FailingDisk {
+        fn get_len(&self) -> io::Result<u64> {
+            Ok(4096)
+        }
+    }
+
+    impl FileSetLen for FailingDisk {
+        fn set_len(&self, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FileAllocate for FailingDisk {
+        fn allocate(&self, _offset: u64, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FileSync for FailingDisk {
+        fn fsync(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn fdatasync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PunchHole for FailingDisk {
+        fn punch_hole(&self, _offset: u64, _length: u64) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WriteZeroesAt for FailingDisk {
+        fn write_zeroes_at(&self, _offset: u64, _length: usize) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl DiskFlush for FailingDisk {
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawDescriptors for FailingDisk {
+        fn as_raw_descriptors(&self) -> Vec<RawDescriptor> {
+            Vec::new()
+        }
+    }
+
+    impl base::FileReadWriteAtVolatile for FailingDisk {
+        fn read_at_volatile(&self, _slice: base::VolatileSlice, _offset: u64) -> io::Result<usize> {
+            Err(io::Error::other("injected read error"))
+        }
+
+        fn write_at_volatile(
+            &self,
+            _slice: base::VolatileSlice,
+            _offset: u64,
+        ) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl crate::ToAsyncDisk for FailingDisk {
+        fn to_async_disk(self: Box<Self>, ex: &Executor) -> Result<Box<dyn AsyncDisk>> {
+            Ok(Box::new(AsyncDiskFileWrapper::new(*self, ex)))
+        }
+    }
+
+    impl DiskFile for FailingDisk {}
+
+    #[test]
+    fn async_disk_file_wrapper_read_to_mem_marks_dirty() {
+        let ex = Executor::new().unwrap();
+
+        // Short read across multiple regions marks exact read prefixes only.
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"abcdef").unwrap();
+        let wrapper = AsyncDiskFileWrapper::new(TestFileDisk(file), &ex);
+        let mem = Arc::new(TrackingMem {
+            inner: cros_async::VecIoWrapper::from(vec![0u8; 4096]),
+            dirty: Mutex::new(Vec::new()),
+        });
+        let regions = [
+            MemRegion { offset: 16, len: 4 },
+            MemRegion { offset: 64, len: 8 },
+            MemRegion {
+                offset: 128,
+                len: 8,
+            },
+        ];
+        let n = ex
+            .run_until(wrapper.read_to_mem(
+                0,
+                mem.clone(),
+                MemRegionIter::new(&regions),
+                IoOptions::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(
+            *mem.dirty.lock(),
+            vec![
+                MemRegion { offset: 16, len: 4 },
+                MemRegion { offset: 64, len: 2 },
+            ]
+        );
+
+        // Read error still marks the attempted region dirty.
+        let failing = AsyncDiskFileWrapper::new(FailingDisk, &ex);
+        let mem_err = Arc::new(TrackingMem {
+            inner: cros_async::VecIoWrapper::from(vec![0u8; 4096]),
+            dirty: Mutex::new(Vec::new()),
+        });
+        let err_regions = [MemRegion {
+            offset: 32,
+            len: 16,
+        }];
+        let res = ex
+            .run_until(failing.read_to_mem(
+                0,
+                mem_err.clone(),
+                MemRegionIter::new(&err_regions),
+                IoOptions::default(),
+            ))
+            .unwrap();
+        assert!(res.is_err());
+        assert_eq!(
+            *mem_err.dirty.lock(),
+            vec![MemRegion {
+                offset: 32,
+                len: 16
+            }]
+        );
     }
 }

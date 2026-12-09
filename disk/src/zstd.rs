@@ -363,6 +363,10 @@ fn copy_to_mem(
                 .sub_slice(0, to_copy)
                 .map_err(|e| DiskError::ReadingData(io::Error::other(e)))?
                 .copy_from(&src_slice[..to_copy]);
+            mem.mark_dirty(cros_async::MemRegion {
+                offset: mem_region.offset,
+                len: to_copy,
+            });
 
             total_copied += to_copy;
 
@@ -560,5 +564,39 @@ mod tests {
         assert_eq!(seek_table.find_frame_index(79), Some(5));
         assert_eq!(seek_table.find_frame_index(80), None);
         assert_eq!(seek_table.find_frame_index(300), None);
+    }
+
+    #[test]
+    fn test_copy_to_mem_marks_dirty() {
+        use cros_async::MemRegion;
+        use cros_async::MemRegionIter;
+        use vm_memory::DirtyBitmap;
+        use vm_memory::DirtyLog;
+        use vm_memory::GuestAddress;
+        use vm_memory::GuestMemory;
+
+        let dirty_log = Arc::new(DirtyLog::new());
+        let (bm, shm) = DirtyBitmap::new_shm(16).unwrap();
+        dirty_log.set_bitmap(bm).unwrap();
+        dirty_log.set_log_all_enabled(true).unwrap();
+
+        let gm = Arc::new(
+            GuestMemory::new(&[(GuestAddress(0), 4 * 4096)])
+                .unwrap()
+                .with_dirty_log(dirty_log),
+        );
+        let regions = [MemRegion {
+            offset: 2 * 4096 + 16,
+            len: 8,
+        }];
+        let copied = copy_to_mem(b"zstdata!", gm, MemRegionIter::new(&regions)).unwrap();
+        assert_eq!(copied, 8);
+
+        let map = base::MemoryMappingBuilder::new(16)
+            .from_shared_memory(&shm)
+            .protection(base::Protection::read())
+            .build()
+            .unwrap();
+        assert_eq!(map.read_obj::<u8>(0).unwrap(), 1 << 2);
     }
 }
