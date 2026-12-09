@@ -41,6 +41,7 @@ use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
+use crate::dirty_log::DirtyLog;
 use crate::guest_address::GuestAddress;
 
 mod sys;
@@ -289,6 +290,7 @@ pub struct GuestMemory {
     regions: Arc<[MemoryRegion]>,
     locked: bool,
     use_punchhole_locked: bool,
+    dirty_log: Arc<DirtyLog>,
 }
 
 impl AsRawDescriptors for GuestMemory {
@@ -398,6 +400,7 @@ impl GuestMemory {
             regions: Arc::from(regions),
             locked: false,
             use_punchhole_locked: false,
+            dirty_log: Arc::new(DirtyLog::new()),
         })
     }
 
@@ -440,7 +443,28 @@ impl GuestMemory {
             regions: Arc::from(regions),
             locked: false,
             use_punchhole_locked: false,
+            dirty_log: Arc::new(DirtyLog::new()),
         })
+    }
+
+    /// Attaches a shared [`DirtyLog`] to this `GuestMemory` so clones observe subsequent updates.
+    pub fn with_dirty_log(mut self, dirty_log: Arc<DirtyLog>) -> Self {
+        self.dirty_log = dirty_log;
+        self
+    }
+
+    /// Returns the [`DirtyLog`] attached to this `GuestMemory`.
+    #[inline]
+    pub fn dirty_log(&self) -> &Arc<DirtyLog> {
+        &self.dirty_log
+    }
+
+    /// Marks `[guest_addr, guest_addr + len)` as dirty when dirty logging is enabled.
+    #[inline]
+    pub fn mark_dirty(&self, guest_addr: GuestAddress, len: usize) {
+        if self.dirty_log.is_enabled() {
+            self.dirty_log.mark_dirty_slow(guest_addr.0, len);
+        }
     }
 
     // Whether `MemoryPolicy::LOCK_GUEST_MEMORY` was set.
@@ -568,9 +592,11 @@ impl GuestMemory {
     /// ```
     pub fn write_at_addr(&self, buf: &[u8], guest_addr: GuestAddress) -> Result<usize> {
         let (mapping, offset, _) = self.find_region(guest_addr)?;
-        mapping
+        let written = mapping
             .write_slice(buf, offset)
-            .map_err(|e| Error::MemoryAccess(guest_addr, e))
+            .map_err(|e| Error::MemoryAccess(guest_addr, e))?;
+        self.mark_dirty(guest_addr, written);
+        Ok(written)
     }
 
     /// Writes the entire contents of a slice to guest memory at the specified
@@ -741,7 +767,9 @@ impl GuestMemory {
         let (mapping, offset, _) = self.find_region(guest_addr)?;
         mapping
             .write_obj(val, offset)
-            .map_err(|e| Error::MemoryAccess(guest_addr, e))
+            .map_err(|e| Error::MemoryAccess(guest_addr, e))?;
+        self.mark_dirty(guest_addr, std::mem::size_of::<T>());
+        Ok(())
     }
 
     /// Writes an aligned object to guest memory at the specified guest address using
@@ -773,7 +801,9 @@ impl GuestMemory {
         let (mapping, offset, _) = self.find_region(guest_addr)?;
         mapping
             .write_obj_volatile(val, offset)
-            .map_err(|e| Error::MemoryAccess(guest_addr, e))
+            .map_err(|e| Error::MemoryAccess(guest_addr, e))?;
+        self.mark_dirty(guest_addr, std::mem::size_of::<T>());
+        Ok(())
     }
 
     /// Returns a `VolatileSlice` of `len` bytes starting at `addr`. Returns an error if the slice
@@ -1135,6 +1165,10 @@ unsafe impl BackingMemory for GuestMemory {
         self.get_slice_at_addr(GuestAddress(mem_range.offset), mem_range.len)
             .map_err(|_| mem::Error::InvalidOffset(mem_range.offset, mem_range.len))
     }
+
+    fn mark_dirty(&self, mem_range: cros_async::MemRegion) {
+        GuestMemory::mark_dirty(self, GuestAddress(mem_range.offset), mem_range.len);
+    }
 }
 
 #[cfg(test)]
@@ -1487,5 +1521,55 @@ mod tests {
         for &(addr, value) in writes {
             assert_eq!(gm2.read_obj_from_addr::<u64>(addr).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn guest_memory_dirty_log_hooks() {
+        use crate::dirty_log::DirtyBitmap;
+        use crate::dirty_log::DIRTY_LOG_PAGE_SIZE;
+
+        let dirty_log = Arc::new(DirtyLog::new());
+        let gm = GuestMemory::new(&[(GuestAddress(0), 8 * DIRTY_LOG_PAGE_SIZE)])
+            .unwrap()
+            .with_dirty_log(Arc::clone(&dirty_log));
+        let gm_clone = gm.clone();
+
+        // Install bitmap and enable logging after cloning to verify shared Arc<DirtyLog>.
+        let (bm, shm) = DirtyBitmap::new_shm(16).unwrap();
+        dirty_log.set_bitmap(bm).unwrap();
+        dirty_log.set_log_all_enabled(true).unwrap();
+
+        // write_at_addr -> page 0
+        gm_clone.write_at_addr(b"hello", GuestAddress(16)).unwrap();
+        // write_obj_at_addr -> page 2
+        gm_clone
+            .write_obj_at_addr(0x1234_u64, GuestAddress(2 * DIRTY_LOG_PAGE_SIZE))
+            .unwrap();
+        // write_obj_at_addr_volatile -> page 4
+        gm_clone
+            .write_obj_at_addr_volatile(0x5678_u64, GuestAddress(4 * DIRTY_LOG_PAGE_SIZE))
+            .unwrap();
+        // BackingMemory::mark_dirty -> page 6
+        BackingMemory::mark_dirty(
+            &gm_clone,
+            cros_async::MemRegion {
+                offset: 6 * DIRTY_LOG_PAGE_SIZE,
+                len: 32,
+            },
+        );
+        // Reads must not mark page 1 dirty.
+        let _val: u64 = gm_clone
+            .read_obj_from_addr(GuestAddress(DIRTY_LOG_PAGE_SIZE))
+            .unwrap();
+
+        let map = MemoryMappingBuilder::new(16)
+            .from_shared_memory(&shm)
+            .protection(base::Protection::read())
+            .build()
+            .unwrap();
+        assert_eq!(
+            map.read_obj::<u8>(0).unwrap(),
+            (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6)
+        );
     }
 }

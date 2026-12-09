@@ -402,6 +402,7 @@ impl AsyncDisk for AsyncAndroidSparse {
                     mem.get_volatile_slice(region)
                         .map_err(DiskError::GuestMemory)?
                         .write_bytes(0);
+                    mem.mark_dirty(region);
                 }
                 Ok(mem_size)
             }
@@ -426,6 +427,7 @@ impl AsyncDisk for AsyncAndroidSparse {
                     mem.get_volatile_slice(region)
                         .map_err(DiskError::GuestMemory)?
                         .copy_from(buf);
+                    mem.mark_dirty(region);
                     filled_count += region.len;
                 }
                 Ok(mem_size)
@@ -912,6 +914,72 @@ mod tests {
             let buf = read_exact_at(&*image, 0, 8).await;
             let expected = [10, 20, 10, 20, 30, 40, 30, 40];
             assert_eq!(&expected[..], &buf[..]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn async_read_marks_dirty_log() {
+        let ex = Executor::new().unwrap();
+        ex.run_until(async {
+            let chunks = vec![
+                ChunkWithSize {
+                    chunk: Chunk::DontCare,
+                    expanded_size: 4096,
+                },
+                ChunkWithSize {
+                    chunk: Chunk::Fill([0x11, 0x22, 0x33, 0x44]),
+                    expanded_size: 4096,
+                },
+            ];
+            let image = test_async_image(chunks, &ex).unwrap();
+
+            let dirty_log = Arc::new(vm_memory::DirtyLog::new());
+            let (bm, shm) = vm_memory::DirtyBitmap::new_shm(16).unwrap();
+            dirty_log.set_bitmap(bm).unwrap();
+            dirty_log.set_log_all_enabled(true).unwrap();
+
+            let guest_mem = Arc::new(
+                GuestMemory::new(&[(GuestAddress(0), 4 * 4096)])
+                    .unwrap()
+                    .with_dirty_log(dirty_log),
+            );
+
+            // Read DontCare chunk into page 1.
+            image
+                .read_to_mem(
+                    0,
+                    guest_mem.clone(),
+                    MemRegionIter::new(&[MemRegion {
+                        offset: 4096,
+                        len: 64,
+                    }]),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+
+            // Read Fill chunk into page 3.
+            image
+                .read_to_mem(
+                    4096,
+                    guest_mem.clone(),
+                    MemRegionIter::new(&[MemRegion {
+                        offset: 3 * 4096,
+                        len: 64,
+                    }]),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+
+            let map = base::MemoryMappingBuilder::new(16)
+                .from_shared_memory(&shm)
+                .protection(base::Protection::read())
+                .build()
+                .unwrap();
+            let byte0 = map.read_obj::<u8>(0).unwrap();
+            assert_eq!(byte0, (1 << 1) | (1 << 3));
         })
         .unwrap();
     }
