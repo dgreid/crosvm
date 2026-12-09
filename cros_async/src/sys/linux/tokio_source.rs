@@ -16,6 +16,8 @@ use base::AsRawDescriptor;
 use base::VolatileSlice;
 use tokio::io::unix::AsyncFd;
 
+use crate::mem::mark_regions_dirty_all;
+use crate::mem::mark_regions_dirty_prefix;
 use crate::mem::MemRegion;
 use crate::AsyncError;
 use crate::AsyncResult;
@@ -272,13 +274,32 @@ impl<T: AsRawDescriptor> TokioSource<T> {
         let mem_offsets_vec: Vec<MemRegion> = mem_offsets.into_iter().collect();
         Ok(match &self.fd {
             FdType::Async(async_fd) => {
-                let iovecs = mem_offsets_vec
-                    .into_iter()
-                    .filter_map(|mem_range| mem.get_volatile_slice(mem_range).ok())
-                    .collect::<Vec<VolatileSlice>>();
+                let mut valid_regions = Vec::with_capacity(mem_offsets_vec.len());
+                let mut iovecs = Vec::with_capacity(mem_offsets_vec.len());
+                for mem_range in mem_offsets_vec {
+                    if let Ok(vslice) = mem.get_volatile_slice(mem_range) {
+                        valid_regions.push(mem_range);
+                        iovecs.push(vslice);
+                    }
+                }
                 async_fd
                     .async_io(tokio::io::Interest::READABLE, |fd| {
-                        do_read_vectored(fd.clone(), file_offset, &iovecs)
+                        let res = do_read_vectored(fd.clone(), file_offset, &iovecs);
+                        match &res {
+                            Ok(n) => {
+                                mark_regions_dirty_prefix(mem.as_ref(), &valid_regions, *n);
+                            }
+                            Err(e)
+                                if !matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                mark_regions_dirty_all(mem.as_ref(), &valid_regions);
+                            }
+                            Err(_) => {}
+                        }
+                        res
                     })
                     .await
                     .map_err(AsyncError::Io)?
@@ -287,11 +308,30 @@ impl<T: AsRawDescriptor> TokioSource<T> {
                 let fd = blocking.clone();
                 self.runtime
                     .spawn_blocking(move || {
-                        let iovecs = mem_offsets_vec
-                            .into_iter()
-                            .filter_map(|mem_range| mem.get_volatile_slice(mem_range).ok())
-                            .collect::<Vec<VolatileSlice>>();
-                        do_read_vectored(fd, file_offset, &iovecs)
+                        let mut valid_regions = Vec::with_capacity(mem_offsets_vec.len());
+                        let mut iovecs = Vec::with_capacity(mem_offsets_vec.len());
+                        for mem_range in mem_offsets_vec {
+                            if let Ok(vslice) = mem.get_volatile_slice(mem_range) {
+                                valid_regions.push(mem_range);
+                                iovecs.push(vslice);
+                            }
+                        }
+                        let res = do_read_vectored(fd, file_offset, &iovecs);
+                        match &res {
+                            Ok(n) => {
+                                mark_regions_dirty_prefix(mem.as_ref(), &valid_regions, *n);
+                            }
+                            Err(e)
+                                if !matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                mark_regions_dirty_all(mem.as_ref(), &valid_regions);
+                            }
+                            Err(_) => {}
+                        }
+                        res
                     })
                     .await
                     .map_err(Error::Join)?
@@ -398,5 +438,99 @@ impl<T: AsRawDescriptor> TokioSource<T> {
             .await
             .map_err(Error::Join)?
             .map_err(Error::Fallocate)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use sync::Mutex;
+
+    use super::*;
+    use crate::mem::VecIoWrapper;
+
+    struct TrackingMem {
+        inner: VecIoWrapper,
+        dirty: Mutex<Vec<MemRegion>>,
+    }
+
+    // SAFETY: delegates `get_volatile_slice` directly to `VecIoWrapper`.
+    unsafe impl BackingMemory for TrackingMem {
+        fn get_volatile_slice(&self, mem_range: MemRegion) -> crate::mem::Result<VolatileSlice> {
+            self.inner.get_volatile_slice(mem_range)
+        }
+
+        fn mark_dirty(&self, mem_range: MemRegion) {
+            self.dirty.lock().push(mem_range);
+        }
+    }
+
+    #[test]
+    fn read_to_mem_marks_dirty_prefix_blocking_and_async() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Blocking file path (regular file -> FdType::Blocking -> spawn_blocking).
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"abcdef").unwrap();
+        let mem = Arc::new(TrackingMem {
+            inner: VecIoWrapper::from(vec![0u8; 4096]),
+            dirty: Mutex::new(Vec::new()),
+        });
+        let source = TokioSource::new(file, rt.handle().clone()).unwrap();
+        let n = rt
+            .block_on(source.read_to_mem(
+                Some(0),
+                mem.clone(),
+                [
+                    MemRegion { offset: 16, len: 4 },
+                    MemRegion { offset: 96, len: 8 },
+                    MemRegion {
+                        offset: 256,
+                        len: 8,
+                    },
+                ],
+                IoOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(
+            *mem.dirty.lock(),
+            vec![
+                MemRegion { offset: 16, len: 4 },
+                MemRegion { offset: 96, len: 2 },
+            ]
+        );
+
+        // Async FD path (pipe -> FdType::Async -> async_io).
+        let (rx, mut tx) = base::pipe().unwrap();
+        tx.write_all(b"12345").unwrap();
+        let mem2 = Arc::new(TrackingMem {
+            inner: VecIoWrapper::from(vec![0u8; 4096]),
+            dirty: Mutex::new(Vec::new()),
+        });
+        let pipe_source = TokioSource::new(rx, rt.handle().clone()).unwrap();
+        let n = rt
+            .block_on(pipe_source.read_to_mem(
+                None,
+                mem2.clone(),
+                [
+                    MemRegion { offset: 8, len: 3 },
+                    MemRegion { offset: 64, len: 8 },
+                ],
+                IoOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(
+            *mem2.dirty.lock(),
+            vec![
+                MemRegion { offset: 8, len: 3 },
+                MemRegion { offset: 64, len: 2 },
+            ]
+        );
     }
 }

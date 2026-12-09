@@ -79,6 +79,8 @@ use thiserror::Error as ThisError;
 use crate::common_executor::RawExecutor;
 use crate::common_executor::RawTaskHandle;
 use crate::common_executor::Reactor;
+use crate::mem::mark_regions_dirty_all;
+use crate::mem::mark_regions_dirty_prefix;
 use crate::mem::BackingMemory;
 use crate::waker::WakerToken;
 use crate::waker::WeakWake;
@@ -298,10 +300,26 @@ impl Drop for RegisteredSource {
 // Number of entries in the ring.
 const NUM_ENTRIES: usize = 256;
 
+// Destination regions of a pending read operation, marked dirty when the CQE is reaped.
+enum ReadRegions {
+    Single(MemRegion),
+    Multi(Box<[MemRegion]>),
+}
+
+impl ReadRegions {
+    fn as_slice(&self) -> &[MemRegion] {
+        match self {
+            ReadRegions::Single(region) => std::slice::from_ref(region),
+            ReadRegions::Multi(regions) => regions,
+        }
+    }
+}
+
 // An operation that has been submitted to the uring and is potentially being waited on.
 struct OpData {
     _file: Arc<File>,
-    _mem: Option<Arc<dyn BackingMemory + Send + Sync>>,
+    mem: Option<Arc<dyn BackingMemory + Send + Sync>>,
+    read_regions: Option<ReadRegions>,
     waker: Option<Waker>,
     canceled: bool,
 }
@@ -462,6 +480,7 @@ impl UringReactor {
         &self,
         source: &RegisteredSource,
         mem: Option<Arc<dyn BackingMemory + Send + Sync>>,
+        read_regions: Option<ReadRegions>,
         add_op: F,
     ) -> Result<WakerToken>
     where
@@ -482,7 +501,8 @@ impl UringReactor {
 
         entry.insert(OpStatus::Pending(OpData {
             _file: src,
-            _mem: mem,
+            mem,
+            read_regions,
             waker: None,
             canceled: false,
         }));
@@ -495,7 +515,7 @@ impl UringReactor {
         source: &RegisteredSource,
         events: base::EventType,
     ) -> Result<WakerToken> {
-        self.submit_op(source, None, |fd, token| {
+        self.submit_op(source, None, None, |fd, token| {
             self.ctx.add_poll_fd(fd, events, token)
         })
     }
@@ -507,7 +527,7 @@ impl UringReactor {
         len: u64,
         mode: u32,
     ) -> Result<WakerToken> {
-        self.submit_op(source, None, |fd, token| {
+        self.submit_op(source, None, None, |fd, token| {
             self.ctx.add_fallocate(fd, offset, len, mode, token)
         })
     }
@@ -526,7 +546,9 @@ impl UringReactor {
     }
 
     fn submit_fsync(&self, source: &RegisteredSource) -> Result<WakerToken> {
-        self.submit_op(source, None, |fd, token| self.ctx.add_fsync(fd, token))
+        self.submit_op(source, None, None, |fd, token| {
+            self.ctx.add_fsync(fd, token)
+        })
     }
 
     fn submit_read_to_vectored(
@@ -550,38 +572,47 @@ impl UringReactor {
             };
             // The SQE holds the length in a 32-bit field; anything larger needs readv.
             if let Ok(len) = u32::try_from(size) {
-                return self.submit_op(source, Some(mem), |fd, token| {
-                    // SAFETY:
-                    // Safe because the address is within the Memory that an Arc is kept for the
-                    // duration to ensure the memory is valid while the kernel accesses it.
-                    // Tested by `dont_drop_backing_mem_read` unit test.
-                    unsafe { self.ctx.add_read(ptr, len, fd, offset, token) }
-                });
+                return self.submit_op(
+                    source,
+                    Some(mem),
+                    Some(ReadRegions::Single(region)),
+                    |fd, token| {
+                        // SAFETY:
+                        // Safe because the address is within the Memory that an Arc is kept for the
+                        // duration to ensure the memory is valid while the kernel accesses it.
+                        // Tested by `dont_drop_backing_mem_read` unit test.
+                        unsafe { self.ctx.add_read(ptr, len, fd, offset, token) }
+                    },
+                );
             }
         }
 
-        let iovecs = first
-            .into_iter()
-            .chain(addrs)
-            .map(|mem_range| {
-                let vslice = mem
-                    .get_volatile_slice(mem_range)
-                    .map_err(|_| Error::InvalidOffset)?;
-                // SAFETY:
-                // Safe because we guarantee that the memory pointed to by `iovecs` lives until the
-                // transaction is complete and the completion has been returned from `wait()`.
-                Ok(unsafe { IoBufMut::from_raw_parts(vslice.as_mut_ptr(), vslice.size()) })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut regions = Vec::new();
+        let mut iovecs = Vec::new();
+        for mem_range in first.into_iter().chain(addrs) {
+            let vslice = mem
+                .get_volatile_slice(mem_range)
+                .map_err(|_| Error::InvalidOffset)?;
+            regions.push(mem_range);
+            // SAFETY:
+            // Safe because we guarantee that the memory pointed to by `iovecs` lives until the
+            // transaction is complete and the completion has been returned from `wait()`.
+            iovecs.push(unsafe { IoBufMut::from_raw_parts(vslice.as_mut_ptr(), vslice.size()) });
+        }
         let iovecs = Pin::from(iovecs.into_boxed_slice());
 
-        self.submit_op(source, Some(mem), |fd, token| {
-            // SAFETY:
-            // Safe because all the addresses are within the Memory that an Arc is kept for the
-            // duration to ensure the memory is valid while the kernel accesses it.
-            // Tested by `dont_drop_backing_mem_read` unit test.
-            unsafe { self.ctx.add_readv(iovecs, fd, offset, token) }
-        })
+        self.submit_op(
+            source,
+            Some(mem),
+            Some(ReadRegions::Multi(regions.into_boxed_slice())),
+            |fd, token| {
+                // SAFETY:
+                // Safe because all the addresses are within the Memory that an Arc is kept for the
+                // duration to ensure the memory is valid while the kernel accesses it.
+                // Tested by `dont_drop_backing_mem_read` unit test.
+                unsafe { self.ctx.add_readv(iovecs, fd, offset, token) }
+            },
+        )
     }
 
     fn submit_write_from_vectored(
@@ -605,7 +636,7 @@ impl UringReactor {
             };
             // The SQE holds the length in a 32-bit field; anything larger needs writev.
             if let Ok(len) = u32::try_from(size) {
-                return self.submit_op(source, Some(mem), |fd, token| {
+                return self.submit_op(source, Some(mem), None, |fd, token| {
                     // SAFETY:
                     // Safe because the address is within the Memory that an Arc is kept for the
                     // duration to ensure the memory is valid while the kernel accesses it.
@@ -630,7 +661,7 @@ impl UringReactor {
             .collect::<Result<Vec<_>>>()?;
         let iovecs = Pin::from(iovecs.into_boxed_slice());
 
-        self.submit_op(source, Some(mem), |fd, token| {
+        self.submit_op(source, Some(mem), None, |fd, token| {
             // SAFETY:
             // Safe because all the addresses are within the Memory that an Arc is kept for the
             // duration to ensure the memory is valid while the kernel accesses it.
@@ -743,6 +774,30 @@ impl Reactor for UringReactor {
                 // No one is waiting on a Nop.
                 OpStatus::Nop => mem::drop(ring.ops.remove(token)),
                 OpStatus::Pending(data) => {
+                    if let (Some(mem), Some(read_regions)) = (&data.mem, &data.read_regions) {
+                        let completed_res = match ring.ops.get(token) {
+                            Some(OpStatus::Completed(Some(res))) => res,
+                            _ => unreachable!(),
+                        };
+                        match completed_res {
+                            Ok(n) => {
+                                mark_regions_dirty_prefix(
+                                    mem.as_ref(),
+                                    read_regions.as_slice(),
+                                    *n as usize,
+                                );
+                            }
+                            Err(e)
+                                if !matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                mark_regions_dirty_all(mem.as_ref(), read_regions.as_slice());
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     if data.canceled {
                         // No one is waiting for this operation and the uring is done with
                         // it so it's safe to remove.
@@ -1188,5 +1243,133 @@ mod tests {
             Error::ExecutorGone => {}
             e => panic!("Unexpected error after dropping executor: {e}"),
         }
+    }
+
+    struct TrackingMem {
+        inner: VecIoWrapper,
+        dirty: Mutex<Vec<MemRegion>>,
+    }
+
+    impl TrackingMem {
+        fn new(size: usize) -> Self {
+            Self {
+                inner: VecIoWrapper::from(vec![0u8; size]),
+                dirty: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn dirty_regions(&self) -> Vec<MemRegion> {
+            self.dirty.lock().clone()
+        }
+    }
+
+    // SAFETY: delegates `get_volatile_slice` directly to `VecIoWrapper`.
+    unsafe impl BackingMemory for TrackingMem {
+        fn get_volatile_slice(
+            &self,
+            mem_range: MemRegion,
+        ) -> crate::mem::Result<base::VolatileSlice> {
+            self.inner.get_volatile_slice(mem_range)
+        }
+
+        fn mark_dirty(&self, mem_range: MemRegion) {
+            self.dirty.lock().push(mem_range);
+        }
+    }
+
+    #[test]
+    fn read_to_mem_marks_dirty_prefix() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"abcdef").unwrap();
+
+        let mem = Arc::new(TrackingMem::new(4096));
+        let bm: Arc<dyn BackingMemory + Send + Sync> = mem.clone();
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let src = ex.reactor.register_source(&ex, &file).unwrap();
+
+        // Single-region read (IORING_OP_READ fast path) with short read (6 of 16 bytes).
+        let op = src
+            .start_read_to_mem(
+                Some(0),
+                Arc::clone(&bm),
+                [MemRegion {
+                    offset: 64,
+                    len: 16,
+                }],
+            )
+            .unwrap();
+        let n = ex.run_until(op).unwrap().unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(mem.dirty_regions(), vec![MemRegion { offset: 64, len: 6 }]);
+
+        // Multi-region read (IORING_OP_READV) spanning 4 + 2 bytes of a 4 + 8 + 8 request.
+        mem.dirty.lock().clear();
+        let op = src
+            .start_read_to_mem(
+                Some(0),
+                Arc::clone(&bm),
+                [
+                    MemRegion {
+                        offset: 128,
+                        len: 4,
+                    },
+                    MemRegion {
+                        offset: 256,
+                        len: 8,
+                    },
+                    MemRegion {
+                        offset: 512,
+                        len: 8,
+                    },
+                ],
+            )
+            .unwrap();
+        let n = ex.run_until(op).unwrap().unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(
+            mem.dirty_regions(),
+            vec![
+                MemRegion {
+                    offset: 128,
+                    len: 4
+                },
+                MemRegion {
+                    offset: 256,
+                    len: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn canceled_read_marks_dirty_on_cqe_reap() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let mem = Arc::new(TrackingMem::new(4096));
+        let bm: Arc<dyn BackingMemory + Send + Sync> = mem.clone();
+        let (rx, mut tx) = base::pipe().unwrap();
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let src = ex.reactor.register_source(&ex, &rx).unwrap();
+
+        let region = MemRegion { offset: 16, len: 8 };
+        let pending = src
+            .start_read_to_mem(None, Arc::clone(&bm), [region])
+            .unwrap();
+        // Cancel before completion.
+        drop(pending);
+        assert!(mem.dirty_regions().is_empty());
+
+        // Write to pipe and drain the ring so the CQE is reaped.
+        let _ = tx.write_all(&[0x5au8; 8]);
+        ex.run_until(UringQueueEmpty { ex: &ex }).unwrap();
+
+        // Whether the CQE completed with Ok(8) or Err(ECANCELED), the region must be marked dirty.
+        assert_eq!(mem.dirty_regions(), vec![region]);
     }
 }
