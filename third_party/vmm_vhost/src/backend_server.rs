@@ -76,6 +76,12 @@ pub trait Backend {
     ) -> Result<Option<File>>;
     fn check_device_state(&mut self) -> Result<()>;
     fn get_shmem_config(&mut self) -> Result<Vec<SharedMemoryRegion>>;
+    fn set_log_base(&mut self, _log: &VhostUserLog, _file: File) -> Result<()> {
+        Err(Error::InvalidOperation)
+    }
+    fn set_log_fd(&mut self, _file: Option<File>) -> Result<()> {
+        Err(Error::InvalidOperation)
+    }
 }
 
 impl<'a> AsMut<dyn Backend + 'a> for dyn Backend + 'a {
@@ -217,6 +223,14 @@ where
 
     fn get_shmem_config(&mut self) -> Result<Vec<SharedMemoryRegion>> {
         self.as_mut().get_shmem_config()
+    }
+
+    fn set_log_base(&mut self, log: &VhostUserLog, file: File) -> Result<()> {
+        self.as_mut().set_log_base(log, file)
+    }
+
+    fn set_log_fd(&mut self, file: Option<File>) -> Result<()> {
+        self.as_mut().set_log_fd(file)
     }
 }
 
@@ -408,6 +422,24 @@ impl<S: Backend> BackendServer<S> {
             }
             Ok(FrontendReq::SET_MEM_TABLE) => {
                 let res = self.set_mem_table(&hdr, size, &buf, files);
+                self.send_ack_message(&hdr, res.is_ok())?;
+                res?;
+            }
+            Ok(FrontendReq::SET_LOG_BASE) => {
+                if self.acked_protocol_features & VhostUserProtocolFeatures::LOG_SHMFD.bits() == 0 {
+                    return Err(Error::InvalidOperation);
+                }
+                let file = into_single_file(files).ok_or(Error::IncorrectFds)?;
+                let msg = self.extract_request_body::<VhostUserLog>(&hdr, size, &buf)?;
+                self.backend.set_log_base(&msg, file)?;
+                self.send_reply_message(&hdr, &msg)?;
+            }
+            Ok(FrontendReq::SET_LOG_FD) => {
+                self.check_request_size(&hdr, size, 0)?;
+                if files.len() > 1 {
+                    return Err(Error::IncorrectFds);
+                }
+                let res = self.backend.set_log_fd(files.into_iter().next());
                 self.send_ack_message(&hdr, res.is_ok())?;
                 res?;
             }
@@ -917,9 +949,13 @@ impl<S: Backend> AsRawDescriptor for BackendServer<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::thread;
 
+    use base::Event;
     use base::INVALID_DESCRIPTOR;
+    use tempfile::tempfile;
 
     use super::*;
     use crate::test_backend::TestBackend;
@@ -927,9 +963,230 @@ mod tests {
     use crate::BackendClient;
     use crate::Connection;
 
+    #[derive(Default)]
+    struct LogRecorder {
+        log_base_calls: Vec<VhostUserLog>,
+        log_fd_calls: Vec<bool>,
+    }
+
+    struct LogTestBackend {
+        inner: TestBackend,
+        recorder: Arc<Mutex<LogRecorder>>,
+    }
+
+    impl LogTestBackend {
+        fn new() -> (Self, Arc<Mutex<LogRecorder>>) {
+            let recorder = Arc::new(Mutex::new(LogRecorder::default()));
+            (
+                Self {
+                    inner: TestBackend::new(),
+                    recorder: recorder.clone(),
+                },
+                recorder,
+            )
+        }
+    }
+
+    impl Backend for LogTestBackend {
+        fn set_owner(&mut self) -> Result<()> {
+            self.inner.set_owner()
+        }
+
+        fn reset_owner(&mut self) -> Result<()> {
+            self.inner.reset_owner()
+        }
+
+        fn get_features(&mut self) -> Result<u64> {
+            self.inner.get_features()
+        }
+
+        fn set_features(&mut self, features: u64) -> Result<()> {
+            self.inner.set_features(features)
+        }
+
+        fn set_mem_table(&mut self, ctx: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
+            self.inner.set_mem_table(ctx, files)
+        }
+
+        fn set_vring_num(&mut self, index: u32, num: u32) -> Result<()> {
+            self.inner.set_vring_num(index, num)
+        }
+
+        fn set_vring_addr(
+            &mut self,
+            index: u32,
+            flags: VhostUserVringAddrFlags,
+            descriptor: u64,
+            used: u64,
+            available: u64,
+            log: u64,
+        ) -> Result<()> {
+            self.inner
+                .set_vring_addr(index, flags, descriptor, used, available, log)
+        }
+
+        fn set_vring_base(&mut self, index: u32, base: u32) -> Result<()> {
+            self.inner.set_vring_base(index, base)
+        }
+
+        fn get_vring_base(&mut self, index: u32) -> Result<VhostUserVringState> {
+            self.inner.get_vring_base(index)
+        }
+
+        fn set_vring_kick(&mut self, index: u8, fd: Option<File>) -> Result<()> {
+            self.inner.set_vring_kick(index, fd)
+        }
+
+        fn set_vring_call(&mut self, index: u8, fd: Option<File>) -> Result<()> {
+            self.inner.set_vring_call(index, fd)
+        }
+
+        fn set_vring_err(&mut self, index: u8, fd: Option<File>) -> Result<()> {
+            self.inner.set_vring_err(index, fd)
+        }
+
+        fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures> {
+            self.inner.get_protocol_features()
+        }
+
+        fn set_protocol_features(&mut self, features: u64) -> Result<()> {
+            self.inner.set_protocol_features(features)
+        }
+
+        fn get_queue_num(&mut self) -> Result<u64> {
+            self.inner.get_queue_num()
+        }
+
+        fn set_vring_enable(&mut self, index: u32, enable: bool) -> Result<()> {
+            self.inner.set_vring_enable(index, enable)
+        }
+
+        fn get_config(
+            &mut self,
+            offset: u32,
+            size: u32,
+            flags: VhostUserConfigFlags,
+        ) -> Result<Vec<u8>> {
+            self.inner.get_config(offset, size, flags)
+        }
+
+        fn set_config(
+            &mut self,
+            offset: u32,
+            buf: &[u8],
+            flags: VhostUserConfigFlags,
+        ) -> Result<()> {
+            self.inner.set_config(offset, buf, flags)
+        }
+
+        fn get_inflight_fd(
+            &mut self,
+            inflight: &VhostUserInflight,
+        ) -> Result<(VhostUserInflight, File)> {
+            self.inner.get_inflight_fd(inflight)
+        }
+
+        fn set_inflight_fd(&mut self, inflight: &VhostUserInflight, file: File) -> Result<()> {
+            self.inner.set_inflight_fd(inflight, file)
+        }
+
+        fn get_max_mem_slots(&mut self) -> Result<u64> {
+            self.inner.get_max_mem_slots()
+        }
+
+        fn add_mem_region(&mut self, region: &VhostUserSingleMemoryRegion, fd: File) -> Result<()> {
+            self.inner.add_mem_region(region, fd)
+        }
+
+        fn remove_mem_region(&mut self, region: &VhostUserSingleMemoryRegion) -> Result<()> {
+            self.inner.remove_mem_region(region)
+        }
+
+        fn set_device_state_fd(
+            &mut self,
+            transfer_direction: VhostUserTransferDirection,
+            migration_phase: VhostUserMigrationPhase,
+            fd: File,
+        ) -> Result<Option<File>> {
+            self.inner
+                .set_device_state_fd(transfer_direction, migration_phase, fd)
+        }
+
+        fn check_device_state(&mut self) -> Result<()> {
+            self.inner.check_device_state()
+        }
+
+        fn get_shmem_config(&mut self) -> Result<Vec<SharedMemoryRegion>> {
+            self.inner.get_shmem_config()
+        }
+
+        fn set_log_base(&mut self, log: &VhostUserLog, _file: File) -> Result<()> {
+            self.recorder.lock().unwrap().log_base_calls.push(*log);
+            Ok(())
+        }
+
+        fn set_log_fd(&mut self, file: Option<File>) -> Result<()> {
+            self.recorder
+                .lock()
+                .unwrap()
+                .log_fd_calls
+                .push(file.is_some());
+            Ok(())
+        }
+    }
+
     fn handle_one<S: Backend>(server: &mut BackendServer<S>) -> Result<()> {
         let (hdr, files) = server.recv_header()?;
         server.process_message(hdr, files)
+    }
+
+    fn negotiate_protocol_features<S: Backend>(
+        client: &Connection,
+        server: &mut BackendServer<S>,
+        protocol_features: VhostUserProtocolFeatures,
+    ) {
+        // SET_OWNER
+        let hdr = VhostUserMsgHeader::new_request_header(FrontendReq::SET_OWNER, 0, false);
+        client.send_header_only_message(&hdr, None).unwrap();
+        handle_one(server).unwrap();
+
+        // GET_FEATURES
+        let hdr = VhostUserMsgHeader::new_request_header(FrontendReq::GET_FEATURES, 0, false);
+        client.send_header_only_message(&hdr, None).unwrap();
+        handle_one(server).unwrap();
+        let (_reply_hdr, features, rfds) = client.recv_message::<VhostUserU64>().unwrap();
+        assert!(rfds.is_empty());
+        assert_eq!(features.value, VIRTIO_FEATURES);
+
+        // SET_FEATURES
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_FEATURES,
+            mem::size_of::<VhostUserU64>() as u32,
+            false,
+        );
+        client
+            .send_message(&hdr, &VhostUserU64::new(VIRTIO_FEATURES), None)
+            .unwrap();
+        handle_one(server).unwrap();
+
+        // GET_PROTOCOL_FEATURES
+        let hdr =
+            VhostUserMsgHeader::new_request_header(FrontendReq::GET_PROTOCOL_FEATURES, 0, false);
+        client.send_header_only_message(&hdr, None).unwrap();
+        handle_one(server).unwrap();
+        let (_reply_hdr, _pfeatures, rfds) = client.recv_message::<VhostUserU64>().unwrap();
+        assert!(rfds.is_empty());
+
+        // SET_PROTOCOL_FEATURES
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_PROTOCOL_FEATURES,
+            mem::size_of::<VhostUserU64>() as u32,
+            false,
+        );
+        client
+            .send_message(&hdr, &VhostUserU64::new(protocol_features.bits()), None)
+            .unwrap();
+        handle_one(server).unwrap();
     }
 
     #[test]
@@ -939,6 +1196,358 @@ mod tests {
         let handler = BackendServer::new(p1, backend);
 
         assert!(handler.as_raw_descriptor() != INVALID_DESCRIPTOR);
+    }
+
+    #[test]
+    fn test_set_log_base_requires_log_shmfd() {
+        let (client, server_conn) = Connection::pair().unwrap();
+        let (backend, recorder) = LogTestBackend::new();
+        let mut server = BackendServer::new(server_conn, backend);
+
+        negotiate_protocol_features(&client, &mut server, VhostUserProtocolFeatures::REPLY_ACK);
+
+        let file = tempfile().unwrap();
+        let log = VhostUserLog::new(0x1000, 0);
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_BASE,
+            mem::size_of::<VhostUserLog>() as u32,
+            false,
+        );
+        client
+            .send_message(&hdr, &log, Some(&[file.as_raw_descriptor()]))
+            .unwrap();
+
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidOperation)
+        ));
+        assert!(recorder.lock().unwrap().log_base_calls.is_empty());
+    }
+
+    #[test]
+    fn test_set_log_base_fd_counts() {
+        let (client, server_conn) = Connection::pair().unwrap();
+        let (backend, recorder) = LogTestBackend::new();
+        let mut server = BackendServer::new(server_conn, backend);
+
+        negotiate_protocol_features(&client, &mut server, VhostUserProtocolFeatures::LOG_SHMFD);
+
+        let log = VhostUserLog::new(0x2000, 0x1000);
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_BASE,
+            mem::size_of::<VhostUserLog>() as u32,
+            false,
+        );
+
+        // 0 FDs
+        client.send_message(&hdr, &log, None).unwrap();
+        assert!(matches!(handle_one(&mut server), Err(Error::IncorrectFds)));
+        assert!(recorder.lock().unwrap().log_base_calls.is_empty());
+
+        // 2 FDs
+        let file1 = tempfile().unwrap();
+        let file2 = tempfile().unwrap();
+        client
+            .send_message(
+                &hdr,
+                &log,
+                Some(&[file1.as_raw_descriptor(), file2.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(handle_one(&mut server), Err(Error::IncorrectFds)));
+        assert!(recorder.lock().unwrap().log_base_calls.is_empty());
+
+        // 1 FD
+        client
+            .send_message(&hdr, &log, Some(&[file1.as_raw_descriptor()]))
+            .unwrap();
+        handle_one(&mut server).unwrap();
+        assert_eq!(recorder.lock().unwrap().log_base_calls, vec![log]);
+
+        let (reply_hdr, reply_body, reply_fds) = client.recv_message::<VhostUserLog>().unwrap();
+        assert!(reply_hdr.is_reply_for(&hdr));
+        assert_eq!(reply_hdr.get_size(), mem::size_of::<VhostUserLog>() as u32);
+        assert_eq!(reply_hdr.get_size(), 16);
+        assert_eq!(reply_body, log);
+        assert!(reply_fds.is_empty());
+    }
+
+    #[test]
+    fn test_set_log_base_invalid_size_and_overflow() {
+        let (client, server_conn) = Connection::pair().unwrap();
+        let (backend, recorder) = LogTestBackend::new();
+        let mut server = BackendServer::new(server_conn, backend);
+
+        negotiate_protocol_features(&client, &mut server, VhostUserProtocolFeatures::LOG_SHMFD);
+        let file = tempfile().unwrap();
+
+        // Wrong body size (8 bytes instead of 16)
+        let bad_size_hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_BASE,
+            mem::size_of::<VhostUserU64>() as u32,
+            false,
+        );
+        client
+            .send_message(
+                &bad_size_hdr,
+                &VhostUserU64::new(0x1000),
+                Some(&[file.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidMessage)
+        ));
+
+        // Zero mmap_size
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_BASE,
+            mem::size_of::<VhostUserLog>() as u32,
+            false,
+        );
+        client
+            .send_message(
+                &hdr,
+                &VhostUserLog::new(0, 0),
+                Some(&[file.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidMessage)
+        ));
+
+        // mmap_offset + mmap_size overflow
+        client
+            .send_message(
+                &hdr,
+                &VhostUserLog::new(0x1000, u64::MAX - 0xfff),
+                Some(&[file.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidMessage)
+        ));
+
+        assert!(recorder.lock().unwrap().log_base_calls.is_empty());
+    }
+
+    #[test]
+    fn test_set_log_base_reply_with_and_without_reply_ack() {
+        for enable_reply_ack in [false, true] {
+            let (client_conn, server_conn) = Connection::pair().unwrap();
+            let (backend, recorder) = LogTestBackend::new();
+            // Exercise `impl<'a, T: AsMut<dyn Backend + 'a>> Backend for T` via Box<dyn Backend>.
+            let boxed_backend: Box<dyn Backend> = Box::new(backend);
+            let mut server = BackendServer::new(server_conn, boxed_backend);
+
+            let proto_features = if enable_reply_ack {
+                VhostUserProtocolFeatures::LOG_SHMFD | VhostUserProtocolFeatures::REPLY_ACK
+            } else {
+                VhostUserProtocolFeatures::LOG_SHMFD
+            };
+            negotiate_protocol_features(&client_conn, &mut server, proto_features);
+
+            let mut client = BackendClient::new(client_conn);
+            client.set_need_reply(enable_reply_ack);
+
+            let expected = VhostUserLog::new(0x4000, 0x2000);
+            let client_thread = thread::spawn(move || {
+                let file = tempfile().unwrap();
+                let reply = client
+                    .set_log_base_shmfd(&expected, file.as_raw_descriptor())
+                    .unwrap();
+                assert_eq!(reply, expected);
+
+                let features = client.get_features().unwrap();
+                assert_eq!(features, VIRTIO_FEATURES);
+            });
+
+            // SET_LOG_BASE
+            handle_one(&mut server).unwrap();
+            // Follow-up GET_FEATURES proves no extra REPLY_ACK message was sent.
+            handle_one(&mut server).unwrap();
+
+            client_thread.join().unwrap();
+            assert_eq!(recorder.lock().unwrap().log_base_calls, vec![expected]);
+        }
+
+        // Also verify `set_log_base_shmfd` accepts QEMU libvhost-user's 8-byte u64 (0) reply.
+        let (client_conn, server_conn) = Connection::pair().unwrap();
+        let client = BackendClient::new(client_conn);
+        let expected = VhostUserLog::new(0x4000, 0x1000);
+        let server_thread = thread::spawn(move || {
+            let (hdr, _body, files) = server_conn.recv_message::<VhostUserLog>().unwrap();
+            assert_eq!(files.len(), 1);
+            let reply_hdr = VhostUserMsgHeader::new_reply_header(
+                FrontendReq::SET_LOG_BASE,
+                mem::size_of::<VhostUserU64>() as u32,
+            );
+            assert!(reply_hdr.is_reply_for(&hdr));
+            server_conn
+                .send_message(&reply_hdr, &VhostUserU64::new(expected.mmap_size), None)
+                .unwrap();
+        });
+        let file = tempfile().unwrap();
+        let reply = client
+            .set_log_base_shmfd(&expected, file.as_raw_descriptor())
+            .unwrap();
+        assert_eq!(reply, expected);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_set_log_fd_fd_counts_and_size() {
+        let (client, server_conn) = Connection::pair().unwrap();
+        let (backend, recorder) = LogTestBackend::new();
+        let mut server = BackendServer::new(server_conn, backend);
+
+        let hdr = VhostUserMsgHeader::new_request_header(FrontendReq::SET_LOG_FD, 0, false);
+
+        // 0 FDs
+        client.send_header_only_message(&hdr, None).unwrap();
+        handle_one(&mut server).unwrap();
+        assert_eq!(recorder.lock().unwrap().log_fd_calls, vec![false]);
+
+        // 1 FD
+        let event1 = Event::new().unwrap();
+        client
+            .send_header_only_message(&hdr, Some(&[event1.as_raw_descriptor()]))
+            .unwrap();
+        handle_one(&mut server).unwrap();
+        assert_eq!(recorder.lock().unwrap().log_fd_calls, vec![false, true]);
+
+        // 2 FDs
+        let event2 = Event::new().unwrap();
+        client
+            .send_header_only_message(
+                &hdr,
+                Some(&[event1.as_raw_descriptor(), event2.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(handle_one(&mut server), Err(Error::IncorrectFds)));
+        assert_eq!(recorder.lock().unwrap().log_fd_calls, vec![false, true]);
+
+        // Non-zero body size
+        let bad_hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_FD,
+            mem::size_of::<VhostUserU64>() as u32,
+            false,
+        );
+        client
+            .send_message(
+                &bad_hdr,
+                &VhostUserU64::new(0),
+                Some(&[event1.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidMessage)
+        ));
+        assert_eq!(recorder.lock().unwrap().log_fd_calls, vec![false, true]);
+    }
+
+    #[test]
+    fn test_set_log_fd_with_and_without_reply_ack() {
+        for enable_reply_ack in [false, true] {
+            let (client_conn, server_conn) = Connection::pair().unwrap();
+            let (backend, recorder) = LogTestBackend::new();
+            // Exercise `impl<'a, T: AsMut<dyn Backend + 'a>> Backend for T` via Box<dyn Backend>.
+            let boxed_backend: Box<dyn Backend> = Box::new(backend);
+            let mut server = BackendServer::new(server_conn, boxed_backend);
+
+            let proto_features = if enable_reply_ack {
+                VhostUserProtocolFeatures::REPLY_ACK
+            } else {
+                VhostUserProtocolFeatures::empty()
+            };
+            negotiate_protocol_features(&client_conn, &mut server, proto_features);
+
+            // 0 FDs via raw header
+            let hdr_no_fd = VhostUserMsgHeader::new_request_header(
+                FrontendReq::SET_LOG_FD,
+                0,
+                enable_reply_ack,
+            );
+            client_conn
+                .send_header_only_message(&hdr_no_fd, None)
+                .unwrap();
+            handle_one(&mut server).unwrap();
+            if enable_reply_ack {
+                let (reply_hdr, ack, rfds) = client_conn.recv_message::<VhostUserU64>().unwrap();
+                assert!(reply_hdr.is_reply_for(&hdr_no_fd));
+                assert_eq!(ack.value, 0);
+                assert!(rfds.is_empty());
+            }
+
+            // 1 FD via BackendClient + follow-up GET_FEATURES to confirm wire framing.
+            let mut client = BackendClient::new(client_conn);
+            client.set_need_reply(enable_reply_ack);
+
+            let client_thread = thread::spawn(move || {
+                let event = Event::new().unwrap();
+                client.set_log_fd(event.as_raw_descriptor()).unwrap();
+                let features = client.get_features().unwrap();
+                assert_eq!(features, VIRTIO_FEATURES);
+            });
+
+            // SET_LOG_FD (1 FD)
+            handle_one(&mut server).unwrap();
+            // GET_FEATURES
+            handle_one(&mut server).unwrap();
+
+            client_thread.join().unwrap();
+            assert_eq!(recorder.lock().unwrap().log_fd_calls, vec![false, true]);
+        }
+    }
+
+    #[test]
+    fn test_default_backend_log_methods_return_invalid_operation() {
+        let (client, server_conn) = Connection::pair().unwrap();
+        let mut server = BackendServer::new(server_conn, TestBackend::new());
+
+        negotiate_protocol_features(
+            &client,
+            &mut server,
+            VhostUserProtocolFeatures::LOG_SHMFD | VhostUserProtocolFeatures::REPLY_ACK,
+        );
+
+        // SET_LOG_BASE: default Backend returns InvalidOperation without sending a reply.
+        let file = tempfile().unwrap();
+        let hdr = VhostUserMsgHeader::new_request_header(
+            FrontendReq::SET_LOG_BASE,
+            mem::size_of::<VhostUserLog>() as u32,
+            true,
+        );
+        client
+            .send_message(
+                &hdr,
+                &VhostUserLog::new(0x1000, 0),
+                Some(&[file.as_raw_descriptor()]),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidOperation)
+        ));
+
+        // SET_LOG_FD: default Backend returns InvalidOperation and sends NACK (1) when REPLY_ACK is
+        // enabled.
+        let fd_hdr = VhostUserMsgHeader::new_request_header(FrontendReq::SET_LOG_FD, 0, true);
+        let event = Event::new().unwrap();
+        client
+            .send_header_only_message(&fd_hdr, Some(&[event.as_raw_descriptor()]))
+            .unwrap();
+        assert!(matches!(
+            handle_one(&mut server),
+            Err(Error::InvalidOperation)
+        ));
+        let (reply_hdr, ack, rfds) = client.recv_message::<VhostUserU64>().unwrap();
+        assert!(reply_hdr.is_reply_for(&fd_hdr));
+        assert_eq!(ack.value, 1);
+        assert!(rfds.is_empty());
     }
 
     #[test]

@@ -333,6 +333,9 @@ impl VhostUserMsgValidator for VhostUserMsgHeader {
 
 pub const VIRTIO_F_RING_PACKED: u32 = 34;
 
+/// Virtio feature flag for logging all write operations on guest memory.
+pub const VHOST_F_LOG_ALL: u32 = 26;
+
 /// Virtio feature flag for the vhost-user protocol features.
 pub const VHOST_USER_F_PROTOCOL_FEATURES: u32 = 30;
 
@@ -747,18 +750,40 @@ impl VhostUserMsgValidator for DeviceStateTransferParameters {
     }
 }
 
+/// Logging shared memory descriptor for the SET_LOG_BASE request.
+#[repr(C)]
+#[derive(
+    Default, Clone, Copy, Debug, PartialEq, Eq, FromBytes, Immutable, IntoBytes, KnownLayout,
+)]
+pub struct VhostUserLog {
+    /// Size of the shared memory region for dirty logging.
+    pub mmap_size: u64,
+    /// Offset of the dirty logging region from the start of the supplied file descriptor.
+    pub mmap_offset: u64,
+}
+
+impl VhostUserLog {
+    /// Create a new instance.
+    pub fn new(mmap_size: u64, mmap_offset: u64) -> Self {
+        Self {
+            mmap_size,
+            mmap_offset,
+        }
+    }
+}
+
+impl VhostUserMsgValidator for VhostUserLog {
+    fn is_valid(&self) -> bool {
+        self.mmap_size > 0 && self.mmap_offset.checked_add(self.mmap_size).is_some()
+    }
+}
+
 /*
- * TODO: support dirty log, live migration and IOTLB operations.
+ * TODO: support live migration and IOTLB operations.
 #[repr(C)]
 pub struct VhostUserVringArea {
     pub index: u32,
     pub flags: u32,
-    pub size: u64,
-    pub offset: u64,
-}
-
-#[repr(C)]
-pub struct VhostUserLog {
     pub size: u64,
     pub offset: u64,
 }
@@ -1346,5 +1371,21 @@ mod tests {
         assert!(msg.is_valid());
         msg.flags |= 0x4;
         assert!(!msg.is_valid());
+    }
+
+    #[test]
+    fn test_vhost_user_log() {
+        assert_eq!(VHOST_F_LOG_ALL, 26);
+        assert_eq!(std::mem::size_of::<VhostUserLog>(), 16);
+
+        let default_log = VhostUserLog::default();
+        assert_eq!(default_log, VhostUserLog::new(0, 0));
+        assert!(!default_log.is_valid());
+
+        assert!(!VhostUserLog::new(0, 0x1000).is_valid());
+        assert!(VhostUserLog::new(0x1000, 0).is_valid());
+        assert!(VhostUserLog::new(0x1000, u64::MAX - 0x1000).is_valid());
+        assert!(!VhostUserLog::new(0x1000, u64::MAX - 0xfff).is_valid());
+        assert!(!VhostUserLog::new(u64::MAX, 1).is_valid());
     }
 }

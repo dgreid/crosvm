@@ -111,6 +111,39 @@ impl BackendClient {
         self.wait_for_ack(&hdr)
     }
 
+    /// Set base address and shared memory descriptor for page modification logging
+    /// (`VHOST_USER_PROTOCOL_F_LOG_SHMFD`).
+    ///
+    /// Accepts both the 16-byte `VhostUserLog` reply echoed by `crosvm`/`rust-vmm` and the 8-byte
+    /// `VhostUserU64` reply sent by QEMU's `libvhost-user`.
+    pub fn set_log_base_shmfd(
+        &self,
+        log: &VhostUserLog,
+        fd: RawDescriptor,
+    ) -> Result<VhostUserLog> {
+        let hdr = self.send_request_with_body(FrontendReq::SET_LOG_BASE, log, Some(&[fd]))?;
+        let (reply, rfds) = self.connection.recv_header()?;
+        if !reply.is_valid() || !reply.is_reply_for(&hdr) || !rfds.is_empty() {
+            return Err(VhostUserError::InvalidMessage);
+        }
+        let (body, extra_files) = self.connection.recv_body_bytes(&reply)?;
+        if !extra_files.is_empty() {
+            return Err(VhostUserError::InvalidMessage);
+        }
+        if let Ok(reply_log) = VhostUserLog::read_from_bytes(&body) {
+            if !reply_log.is_valid() {
+                return Err(VhostUserError::InvalidMessage);
+            }
+            Ok(reply_log)
+        } else if VhostUserU64::read_from_bytes(&body).is_ok() {
+            // QEMU's libvhost-user sends an 8-byte u64 reply (the first 8 bytes of VhostUserLog,
+            // i.e. mmap_size) on successful SET_LOG_BASE.
+            Ok(*log)
+        } else {
+            Err(VhostUserError::InvalidMessage)
+        }
+    }
+
     /// Specify an event file descriptor to signal on log write.
     pub fn set_log_fd(&self, fd: RawDescriptor) -> Result<()> {
         let fds = [fd];
