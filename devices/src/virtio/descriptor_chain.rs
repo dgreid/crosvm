@@ -55,6 +55,9 @@ pub struct DescriptorChain {
     /// The writable memory regions that make up the descriptor chain.
     pub writer: Writer,
 
+    /// Original writable regions retained for completion-time dirty-page logging.
+    pub(crate) writable_regions: SmallVec<[MemRegion; 2]>,
+
     /// The descriptor chain id(only if it is a packed virtqueue descriptor chain)
     pub id: Option<u16>,
 
@@ -130,13 +133,14 @@ impl DescriptorChain {
         );
 
         let reader = Reader::new_from_regions(mem, readable_regions);
-        let writer = Writer::new_from_regions(mem, writable_regions);
+        let writer = Writer::new_from_regions(mem, writable_regions.clone());
 
         let desc_chain = DescriptorChain {
             mem: mem.clone(),
             index,
             reader,
             writer,
+            writable_regions,
             id,
             count,
         };

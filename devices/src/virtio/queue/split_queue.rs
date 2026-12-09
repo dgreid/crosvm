@@ -6,6 +6,7 @@ use std::num::Wrapping;
 use std::sync::atomic::fence;
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use anyhow::bail;
 use anyhow::Context;
@@ -25,6 +26,7 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 use crate::virtio::queue::validate_queue_area;
+use crate::virtio::queue::VringDirtyLog;
 use crate::virtio::DescriptorChain;
 use crate::virtio::Interrupt;
 use crate::virtio::QueueConfig;
@@ -65,6 +67,8 @@ pub struct SplitQueue {
     // Device feature bits accepted by the driver
     features: u64,
     last_used: Wrapping<u16>,
+
+    vring_log: Arc<VringDirtyLog>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +141,7 @@ impl SplitQueue {
             // snapshot system since it is much simpler to just use the zero
             // value and send a potentially spurious interrupt on restore).
             last_used: Wrapping(0),
+            vring_log: config.vring_log().clone(),
         })
     }
 
@@ -251,10 +256,18 @@ impl SplitQueue {
     fn set_avail_event(&mut self, avail_index: Wrapping<u16>) {
         fence(Ordering::SeqCst);
 
-        let avail_event_addr = self.used_ring.unchecked_add(4 + 8 * u64::from(self.size));
+        let avail_event_offset = 4 + 8 * u64::from(self.size);
+        let avail_event_addr = self.used_ring.unchecked_add(avail_event_offset);
         self.mem
             .write_obj_at_addr_volatile(avail_index.0, avail_event_addr)
             .unwrap();
+        if let Some(log_base) = self.vring_log.get() {
+            if let Some(log_addr) = log_base.checked_add(avail_event_offset) {
+                self.mem
+                    .dirty_log()
+                    .mark_vring_dirty(log_addr.0, size_of::<u16>());
+            }
+        }
     }
 
     // Query the value of a single-bit flag in the available ring.
@@ -382,6 +395,41 @@ impl SplitQueue {
         None
     }
 
+    fn mark_used_ring_dirty(
+        &self,
+        start_used: Wrapping<u16>,
+        written_count: usize,
+        base: GuestAddress,
+        mark: impl Fn(u64, usize),
+    ) {
+        let elem_size = size_of::<virtq_used_elem>();
+        let queue_size = usize::from(self.size);
+        let start_idx = usize::from(self.wrap_queue_index(start_used));
+
+        if written_count >= queue_size {
+            if let Some(addr) = base.checked_add(4) {
+                mark(addr.0, queue_size * elem_size);
+            }
+        } else if start_idx + written_count <= queue_size {
+            if let Some(addr) = base.checked_add(4 + (start_idx * elem_size) as u64) {
+                mark(addr.0, written_count * elem_size);
+            }
+        } else {
+            let first_count = queue_size - start_idx;
+            let second_count = written_count - first_count;
+            if let Some(addr) = base.checked_add(4 + (start_idx * elem_size) as u64) {
+                mark(addr.0, first_count * elem_size);
+            }
+            if let Some(addr) = base.checked_add(4) {
+                mark(addr.0, second_count * elem_size);
+            }
+        }
+
+        if let Some(idx_addr) = base.checked_add(2) {
+            mark(idx_addr.0, size_of::<u16>());
+        }
+    }
+
     /// Puts multiple available descriptor heads into the used ring for use by the guest.
     pub fn add_used_with_bytes_written_batch(
         &mut self,
@@ -406,8 +454,22 @@ impl SplitQueue {
         // SAFETY: `used_index_ptr` is always a valid pointer
         let used_index_atomic = unsafe { AtomicU16::from_ptr(used_index_ptr) };
 
-        let mut next_used = self.next_used;
+        let start_used = self.next_used;
+        let mut next_used = start_used;
+        let mut written_count: usize = 0;
         for (desc_chain, len) in desc_chains {
+            if len > 0 && self.mem.dirty_log().is_enabled() {
+                let mut remaining = len as usize;
+                for region in &desc_chain.writable_regions {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let dirty_len = remaining.min(region.len);
+                    self.mem.mark_dirty(GuestAddress(region.offset), dirty_len);
+                    remaining -= dirty_len;
+                }
+            }
+
             let desc_index = desc_chain.index();
             debug_assert!(desc_index < self.size);
             let id = Le32::from(u32::from(desc_index));
@@ -424,12 +486,24 @@ impl SplitQueue {
             };
 
             next_used += Wrapping(1);
+            written_count = written_count.saturating_add(1);
         }
 
-        if next_used != self.next_used {
+        if written_count > 0 {
             fence(Ordering::Release);
             used_index_atomic.store(next_used.0, Ordering::Relaxed);
             self.next_used = next_used;
+
+            if let Some(log_base) = self.vring_log.get() {
+                let dirty_log = self.mem.dirty_log();
+                self.mark_used_ring_dirty(start_used, written_count, log_base, |gpa, len| {
+                    dirty_log.mark_vring_dirty(gpa, len);
+                });
+            } else if self.mem.dirty_log().is_enabled() {
+                self.mark_used_ring_dirty(start_used, written_count, self.used_ring, |gpa, len| {
+                    self.mem.mark_dirty(GuestAddress(gpa), len);
+                });
+            }
         }
     }
 
@@ -594,6 +668,7 @@ impl SplitQueue {
         mem: &GuestMemory,
         event: Event,
         interrupt: Interrupt,
+        vring_log: Arc<VringDirtyLog>,
     ) -> anyhow::Result<SplitQueue> {
         let s: SplitQueueSnapshot = AnySnapshot::from_any(queue_value)?;
         let queue = SplitQueue {
@@ -609,6 +684,7 @@ impl SplitQueue {
             next_used: s.next_used,
             features: s.features,
             last_used: s.last_used,
+            vring_log,
         };
         Ok(queue)
     }
@@ -619,9 +695,12 @@ mod tests {
     use std::convert::TryInto;
     use std::mem::offset_of;
 
+    use base::MemoryMapping;
+    use base::MemoryMappingBuilder;
     use data_model::Le16;
     use data_model::Le32;
     use data_model::Le64;
+    use vm_memory::DirtyBitmap;
     use zerocopy::FromBytes;
     use zerocopy::Immutable;
     use zerocopy::IntoBytes;
@@ -629,6 +708,7 @@ mod tests {
 
     use super::*;
     use crate::virtio::create_descriptor_chain;
+    use crate::virtio::descriptor_chain::VIRTQ_DESC_F_WRITE;
     use crate::virtio::Desc;
     use crate::virtio::Interrupt;
     use crate::virtio::Queue;
@@ -956,5 +1036,229 @@ mod tests {
         // At this moment driver has finished all the previous interrupts, so it
         // should inject interrupt again.
         assert_eq!(queue.trigger_interrupt(), true);
+    }
+
+    const DIRTY_PAGE_SIZE: u64 = 4096;
+
+    fn enable_dirty_log(mem: &GuestMemory, bitmap_bytes: usize, log_all: bool) -> MemoryMapping {
+        let (bitmap, shm) = DirtyBitmap::new_shm(bitmap_bytes).unwrap();
+        let view = MemoryMappingBuilder::new(bitmap_bytes)
+            .from_shared_memory(&shm)
+            .build()
+            .unwrap();
+        mem.dirty_log().set_bitmap(bitmap).unwrap();
+        mem.dirty_log().set_log_all_enabled(log_all).unwrap();
+        view
+    }
+
+    fn is_gpa_dirty(view: &MemoryMapping, gpa: u64) -> bool {
+        let page = gpa / DIRTY_PAGE_SIZE;
+        let byte = view.read_obj::<u8>((page / 8) as usize).unwrap();
+        (byte & (1u8 << (page % 8))) != 0
+    }
+
+    #[test]
+    fn vring_log_without_and_with_log_all() {
+        let desc_table = GuestAddress(0x0);
+        let avail_ring = GuestAddress(0x1000);
+        let used_ring = GuestAddress(0x2000);
+        let buf_addr = GuestAddress(0x4000);
+        let log_base: u64 = 0x6000;
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        for idx in 0..2u16 {
+            let desc = Desc {
+                addr: Le64::from(buf_addr.0),
+                len: Le32::from(64u32),
+                flags: Le16::from(VIRTQ_DESC_F_WRITE),
+                next: Le16::from(0u16),
+            };
+            mem.write_obj_at_addr(desc, desc_table.unchecked_add(u64::from(idx) * 16))
+                .unwrap();
+        }
+        let mut avail = Avail {
+            idx: Le16::from(2u16),
+            ..Default::default()
+        };
+        avail.ring[0] = Le16::from(0u16);
+        avail.ring[1] = Le16::from(1u16);
+        mem.write_obj_at_addr(avail, avail_ring).unwrap();
+        mem.write_obj_at_addr(Used::default(), used_ring).unwrap();
+
+        let mut config = QueueConfig::new(QUEUE_SIZE as u16, 1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_desc_table(desc_table);
+        config.set_avail_ring(avail_ring);
+        config.set_used_ring(used_ring);
+        config.ack_features(1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_ready(true);
+        config.vring_log().set(log_base).unwrap();
+
+        let mut queue = config
+            .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+            .unwrap();
+
+        // VHOST_VRING_F_LOG with VHOST_F_LOG_ALL clear must still mark `log_base` dirty via
+        // `mark_vring_dirty` without marking payload buffers or `used_ring`.
+        let bitmap = enable_dirty_log(&mem, 64, false);
+        let chain0 = queue.pop().unwrap();
+        queue.add_used_with_bytes_written(chain0, 64);
+
+        assert!(is_gpa_dirty(&bitmap, log_base));
+        assert!(!is_gpa_dirty(&bitmap, used_ring.0));
+        assert!(!is_gpa_dirty(&bitmap, buf_addr.0));
+
+        // With VHOST_F_LOG_ALL set, `log_base` (vring_log), `used_ring` (set_avail_event volatile
+        // write), and the writable payload buffer (defense-in-depth) are all marked dirty.
+        mem.dirty_log().set_log_all_enabled(true).unwrap();
+        bitmap.write_slice(&[0u8; 64], 0).unwrap();
+
+        let chain1 = queue.pop().unwrap();
+        queue.add_used_with_bytes_written(chain1, 64);
+
+        assert!(is_gpa_dirty(&bitmap, log_base));
+        assert!(is_gpa_dirty(&bitmap, used_ring.0));
+        assert!(is_gpa_dirty(&bitmap, buf_addr.0));
+    }
+
+    #[test]
+    fn used_ring_wrap_around_and_avail_event_dirty_log() {
+        // Queue size 1024 puts `used_ring` across three 4 KiB pages (0x4000..0x6006):
+        //   - idx & ring[0]: 0x4002..0x400c (page 4)
+        //   - ring[1023]:    0x5ffc..0x6004 (pages 5 & 6)
+        //   - avail_event:   0x6004..0x6006 (page 6)
+        let qsize: u16 = 1024;
+        let desc_table = GuestAddress(0x0);
+        let avail_ring = GuestAddress(0x10000);
+        let used_ring = GuestAddress(0x4000);
+        let buf_addr = GuestAddress(0x14000);
+        let log_base: u64 = 0x8000;
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x20000)]).unwrap();
+        for idx in 0..3u16 {
+            let desc = Desc {
+                addr: Le64::from(buf_addr.0),
+                len: Le32::from(64u32),
+                flags: Le16::from(VIRTQ_DESC_F_WRITE),
+                next: Le16::from(0u16),
+            };
+            mem.write_obj_at_addr(desc, desc_table.unchecked_add(u64::from(idx) * 16))
+                .unwrap();
+        }
+        mem.write_obj_at_addr(Le16::from(3u16), avail_ring.unchecked_add(2))
+            .unwrap();
+        for idx in 0..3u16 {
+            mem.write_obj_at_addr(
+                Le16::from(idx),
+                avail_ring.unchecked_add(4 + u64::from(idx) * 2),
+            )
+            .unwrap();
+        }
+
+        let mut config = QueueConfig::new(qsize, 1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_desc_table(desc_table);
+        config.set_avail_ring(avail_ring);
+        config.set_used_ring(used_ring);
+        config.set_next_used(Wrapping(qsize - 1));
+        config.ack_features(1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_ready(true);
+
+        let mut sq = match config
+            .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+            .unwrap()
+        {
+            Queue::SplitVirtQueue(sq) => sq,
+            _ => panic!("expected split queue"),
+        };
+
+        // Pop two chains before enabling dirty logging so `set_avail_event` does not pre-dirty
+        // page 6 before we test batch wrap-around.
+        let c0 = sq.peek().unwrap();
+        sq.pop_peeked(&c0);
+        let c1 = sq.peek().unwrap();
+        sq.pop_peeked(&c1);
+
+        let bitmap = enable_dirty_log(&mem, 64, true);
+
+        // Batch wraps from slot 1023 (0x5ffc..0x6004) to slot 0 (0x4004..0x400c), plus idx
+        // (0x4002).
+        sq.add_used_with_bytes_written_batch([(c0, 0), (c1, 0)]);
+        assert!(is_gpa_dirty(&bitmap, 0x4000));
+        assert!(is_gpa_dirty(&bitmap, 0x5000));
+        assert!(is_gpa_dirty(&bitmap, 0x6000));
+
+        // Verify `set_avail_event` marks `log_base + 4 + 8 * size` (0xa004 -> page 10) even with
+        // `VHOST_F_LOG_ALL` disabled.
+        mem.dirty_log().set_log_all_enabled(false).unwrap();
+        config.vring_log().set(log_base).unwrap();
+        bitmap.write_slice(&[0u8; 64], 0).unwrap();
+
+        let c2 = sq.peek().unwrap();
+        sq.pop_peeked(&c2);
+        assert!(!is_gpa_dirty(&bitmap, log_base));
+        assert!(!is_gpa_dirty(&bitmap, log_base + 0x1000));
+        assert!(is_gpa_dirty(&bitmap, log_base + 0x2000));
+    }
+
+    #[test]
+    fn restored_split_queue_shares_vring_log() {
+        let desc_table = GuestAddress(0x0);
+        let avail_ring = GuestAddress(0x1000);
+        let used_ring = GuestAddress(0x2000);
+        let buf_addr = GuestAddress(0x4000);
+        let log_base: u64 = 0x6000;
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let desc = Desc {
+            addr: Le64::from(buf_addr.0),
+            len: Le32::from(64u32),
+            flags: Le16::from(VIRTQ_DESC_F_WRITE),
+            next: Le16::from(0u16),
+        };
+        mem.write_obj_at_addr(desc, desc_table).unwrap();
+        let mut avail = Avail {
+            idx: Le16::from(1u16),
+            ..Default::default()
+        };
+        avail.ring[0] = Le16::from(0u16);
+        mem.write_obj_at_addr(avail, avail_ring).unwrap();
+        mem.write_obj_at_addr(Used::default(), used_ring).unwrap();
+
+        let mut config = QueueConfig::new(QUEUE_SIZE as u16, 1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_desc_table(desc_table);
+        config.set_avail_ring(avail_ring);
+        config.set_used_ring(used_ring);
+        config.ack_features(1 << VIRTIO_RING_F_EVENT_IDX);
+        config.set_ready(true);
+
+        let queue = config
+            .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+            .unwrap();
+        let snap = queue.snapshot().unwrap();
+        let config_snap = config.snapshot().unwrap();
+
+        let mut restored_config = QueueConfig::new(QUEUE_SIZE as u16, 1 << VIRTIO_RING_F_EVENT_IDX);
+        restored_config.restore(config_snap).unwrap();
+        let mut restored_queue = Queue::restore(
+            &restored_config,
+            snap,
+            &mem,
+            Event::new().unwrap(),
+            Interrupt::new_for_test(),
+        )
+        .unwrap();
+
+        // Updating `restored_config.vring_log()` after `Queue::restore` must be observed by the
+        // restored queue.
+        let bitmap = enable_dirty_log(&mem, 64, false);
+        restored_config.vring_log().set(log_base).unwrap();
+        let chain = restored_queue.pop().unwrap();
+        restored_queue.add_used_with_bytes_written(chain, 64);
+
+        assert!(is_gpa_dirty(&bitmap, log_base));
+        assert!(!is_gpa_dirty(&bitmap, used_ring.0));
+
+        // Resetting `QueueConfig` disables `vring_log`.
+        restored_config.reset();
+        assert!(restored_config.vring_log().get().is_none());
     }
 }

@@ -582,6 +582,15 @@ impl Writer {
         self.regions.available_bytes()
     }
 
+    fn mark_dirty_up_to(&self, count: usize) {
+        if count == 0 || !self.mem.dirty_log().is_enabled() {
+            return;
+        }
+        for region in self.regions.get_remaining_regions_with_count(count) {
+            self.mem.mark_dirty(GuestAddress(region.offset), region.len);
+        }
+    }
+
     /// Reads data into a volatile slice up to the minimum of the slice's length or the number of
     /// bytes remaining. Returns the number of bytes read.
     pub fn write_from_volatile_slice(&mut self, slice: VolatileSlice) -> usize {
@@ -596,6 +605,7 @@ impl Writer {
                 Err(_) => break, // The slice is fully consumed
             };
         }
+        self.mark_dirty_up_to(written);
         self.regions.consume(written);
         written
     }
@@ -610,9 +620,22 @@ impl Writer {
         count: usize,
     ) -> io::Result<usize> {
         let iovs = self.regions.get_remaining_with_count(&self.mem, count);
-        let read = src.read_vectored_volatile(&iovs[..])?;
-        self.regions.consume(read);
-        Ok(read)
+        match src.read_vectored_volatile(&iovs[..]) {
+            Ok(read) => {
+                self.mark_dirty_up_to(read);
+                self.regions.consume(read);
+                Ok(read)
+            }
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    self.mark_dirty_up_to(count);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Writes data to the descriptor chain buffer from a File at offset `off`.
@@ -626,9 +649,22 @@ impl Writer {
         off: u64,
     ) -> io::Result<usize> {
         let iovs = self.regions.get_remaining_with_count(&self.mem, count);
-        let read = src.read_vectored_at_volatile(&iovs[..], off)?;
-        self.regions.consume(read);
-        Ok(read)
+        match src.read_vectored_at_volatile(&iovs[..], off) {
+            Ok(read) => {
+                self.mark_dirty_up_to(read);
+                self.regions.consume(read);
+                Ok(read)
+            }
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    self.mark_dirty_up_to(count);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn write_all_from<F: FileReadWriteVolatile>(
@@ -772,6 +808,7 @@ impl io::Write for Writer {
             total += count;
         }
 
+        self.mark_dirty_up_to(total);
         self.regions.consume(total);
         Ok(total)
     }
@@ -870,10 +907,14 @@ pub fn create_descriptor_chain(
 mod tests {
     use std::fs::File;
     use std::io::Read;
+    use std::io::Seek;
 
+    use base::MemoryMapping;
+    use base::MemoryMappingBuilder;
     use cros_async::Executor;
     use tempfile::tempfile;
     use tempfile::NamedTempFile;
+    use vm_memory::DirtyBitmap;
 
     use super::*;
 
@@ -1734,5 +1775,176 @@ mod tests {
 
         assert_eq!(writer.available_bytes(), 128);
         assert_eq!(writer.bytes_written(), 384);
+    }
+
+    const DIRTY_PAGE_SIZE: u64 = 4096;
+
+    fn enable_dirty_log(mem: &GuestMemory, bitmap_bytes: usize) -> MemoryMapping {
+        let (bitmap, shm) = DirtyBitmap::new_shm(bitmap_bytes).unwrap();
+        let view = MemoryMappingBuilder::new(bitmap_bytes)
+            .from_shared_memory(&shm)
+            .build()
+            .unwrap();
+        mem.dirty_log().set_bitmap(bitmap).unwrap();
+        mem.dirty_log().set_log_all_enabled(true).unwrap();
+        view
+    }
+
+    fn is_gpa_dirty(view: &MemoryMapping, gpa: u64) -> bool {
+        let page = gpa / DIRTY_PAGE_SIZE;
+        let byte = view.read_obj::<u8>((page / 8) as usize).unwrap();
+        (byte & (1u8 << (page % 8))) != 0
+    }
+
+    struct FailingFile(io::ErrorKind);
+
+    impl FileReadWriteVolatile for FailingFile {
+        fn read_volatile(&mut self, _slice: VolatileSlice) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn write_volatile(&mut self, _slice: VolatileSlice) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+    }
+
+    impl FileReadWriteAtVolatile for FailingFile {
+        fn read_at_volatile(&self, _slice: VolatileSlice, _offset: u64) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn write_at_volatile(&self, _slice: VolatileSlice, _offset: u64) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+    }
+
+    #[test]
+    fn writer_marks_dirty_across_split_and_methods() {
+        use DescriptorType::*;
+
+        let memory = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        // Place three 64-byte writable descriptors at 0x1000, 0x2000, and 0x3000.
+        let mut chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x1000),
+            vec![(Writable, 64), (Writable, 64), (Writable, 64)],
+            0x1000 - 64,
+        )
+        .expect("create_descriptor_chain failed");
+        let mut chain_at = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x100),
+            GuestAddress(0x5000),
+            vec![(Writable, 64), (Writable, 64)],
+            0x1000 - 64,
+        )
+        .expect("create_descriptor_chain failed");
+
+        let bitmap = enable_dirty_log(&memory, 64);
+
+        // Split after the first descriptor: `tail` starts at 0x2000.
+        let mut tail = chain.writer.split_at(64);
+        tail.write_all(&[0xAA; 16]).unwrap();
+        assert!(!is_gpa_dirty(&bitmap, 0x1000));
+        assert!(is_gpa_dirty(&bitmap, 0x2000));
+        assert!(!is_gpa_dirty(&bitmap, 0x3000));
+
+        // Write into the head half via `write_from_volatile_slice` (0x1000).
+        let mut src_buf = [0xBB; 32];
+        let written = chain
+            .writer
+            .write_from_volatile_slice(VolatileSlice::new(&mut src_buf));
+        assert_eq!(written, 32);
+        assert!(is_gpa_dirty(&bitmap, 0x1000));
+        assert!(!is_gpa_dirty(&bitmap, 0x3000));
+
+        // Finish page 0x2000 (48 bytes left) and spill 8 bytes into 0x3000 via `write_from`.
+        let mut file = tempfile().unwrap();
+        file.write_all(&[0xCC; 56]).unwrap();
+        file.rewind().unwrap();
+        tail.write_all_from(&mut file, 56).unwrap();
+        assert!(is_gpa_dirty(&bitmap, 0x3000));
+
+        // Verify `write_from_at` marks only the written prefix (0x5000, not 0x6000).
+        let n_at = chain_at.writer.write_from_at(&file, 32, 0).unwrap();
+        assert_eq!(n_at, 32);
+        assert!(is_gpa_dirty(&bitmap, 0x5000));
+        assert!(!is_gpa_dirty(&bitmap, 0x6000));
+    }
+
+    #[test]
+    fn writer_error_dirty_policy() {
+        use DescriptorType::*;
+
+        let memory = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        let mut chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x1000),
+            vec![(Writable, 64), (Writable, 64), (Writable, 64)],
+            0x1000 - 64,
+        )
+        .expect("create_descriptor_chain failed");
+        let bitmap = enable_dirty_log(&memory, 64);
+
+        // WouldBlock and Interrupted leave guest memory clean.
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
+            let mut src = FailingFile(kind);
+            assert_eq!(
+                chain.writer.write_from(&mut src, 128).unwrap_err().kind(),
+                kind
+            );
+            assert_eq!(
+                chain.writer.write_from_at(&src, 128, 0).unwrap_err().kind(),
+                kind
+            );
+        }
+        assert!(!is_gpa_dirty(&bitmap, 0x1000));
+        assert!(!is_gpa_dirty(&bitmap, 0x2000));
+        assert!(!is_gpa_dirty(&bitmap, 0x3000));
+
+        // Other I/O errors conservatively dirty the requested `count` range, but not beyond.
+        let mut src = FailingFile(io::ErrorKind::Other);
+        assert_eq!(
+            chain.writer.write_from(&mut src, 96).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert!(is_gpa_dirty(&bitmap, 0x1000));
+        assert!(is_gpa_dirty(&bitmap, 0x2000));
+        assert!(!is_gpa_dirty(&bitmap, 0x3000));
+
+        // Same conservative rule for `write_from_at`.
+        bitmap.write_slice(&[0u8; 64], 0).unwrap();
+        assert_eq!(
+            chain.writer.write_from_at(&src, 64, 0).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert!(is_gpa_dirty(&bitmap, 0x1000));
+        assert!(!is_gpa_dirty(&bitmap, 0x2000));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn fuse_writer_write_at_marks_dirty() {
+        use fuse::Writer as FuseWriter;
+        use DescriptorType::*;
+
+        let memory = GuestMemory::new(&[(GuestAddress(0x0), 0x10000)]).unwrap();
+        let mut chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0x0),
+            GuestAddress(0x1000),
+            vec![(Writable, 64), (Writable, 64)],
+            0x1000 - 64,
+        )
+        .expect("create_descriptor_chain failed");
+        let bitmap = enable_dirty_log(&memory, 64);
+
+        let written =
+            FuseWriter::write_at(&mut chain.writer, 64, |w| w.write(&[0x5A; 16])).unwrap();
+        assert_eq!(written, 16);
+        assert!(!is_gpa_dirty(&bitmap, 0x1000));
+        assert!(is_gpa_dirty(&bitmap, 0x2000));
     }
 }

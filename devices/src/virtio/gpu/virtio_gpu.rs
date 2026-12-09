@@ -108,9 +108,10 @@ struct VirtioGpuResource {
     rutabaga_external_mapping: bool,
     guest_cpu_mappable: bool,
 
-    // Only saved for snapshotting, so that we can re-attach backing iovecs with the correct new
-    // host addresses.
+    // Saved for snapshotting (to re-attach backing iovecs with the correct new host addresses) and
+    // for dirty-page tracking on 2D `transfer_read` writes into attached backing memory.
     backing_iovecs: Option<Vec<(GuestAddress, usize)>>,
+    backing_mem: Option<GuestMemory>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +148,7 @@ impl VirtioGpuResource {
             rutabaga_external_mapping: false,
             guest_cpu_mappable,
             backing_iovecs: None,
+            backing_mem: None,
         }
     }
 
@@ -177,6 +179,16 @@ impl VirtioGpuResource {
         resource.backing_iovecs = s.backing_iovecs;
         resource.scanout_data = s.scanout_data;
         resource
+    }
+
+    fn mark_backing_dirty(&self) {
+        if let (Some(mem), Some(iovecs)) = (&self.backing_mem, &self.backing_iovecs) {
+            if mem.dirty_log().is_enabled() {
+                for &(addr, len) in iovecs {
+                    mem.mark_dirty(addr, len);
+                }
+            }
+        }
     }
 }
 
@@ -1107,6 +1119,7 @@ impl VirtioGpu {
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
         self.rutabaga.attach_backing(resource_id, rutabaga_iovecs)?;
         resource.backing_iovecs = Some(vecs);
+        resource.backing_mem = Some(mem.clone());
         Ok(OkNoData)
     }
 
@@ -1119,6 +1132,7 @@ impl VirtioGpu {
 
         self.rutabaga.detach_backing(resource_id)?;
         resource.backing_iovecs = None;
+        resource.backing_mem = None;
         Ok(OkNoData)
     }
 
@@ -1174,6 +1188,7 @@ impl VirtioGpu {
         transfer: Transfer3D,
         buf: Option<VolatileSlice>,
     ) -> VirtioGpuResult {
+        let wrote_to_backing = buf.is_none();
         let buf = buf.map(|vs| {
             IoSliceMut::new(
                 // SAFETY: trivially safe
@@ -1182,6 +1197,11 @@ impl VirtioGpu {
         });
         self.rutabaga
             .transfer_read(ctx_id, resource_id, transfer, buf)?;
+        if wrote_to_backing {
+            if let Some(resource) = self.resources.get(&resource_id) {
+                resource.mark_backing_dirty();
+            }
+        }
         Ok(OkNoData)
     }
 
@@ -1718,13 +1738,17 @@ impl VirtioGpu {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use base::MemoryMappingBuilder;
     use base::SharedMemory;
     use cros_async::MemRegion;
     use rutabaga_gfx::RutabagaBuilder;
     use rutabaga_gfx::RutabagaComponentType;
     use rutabaga_gfx::RutabagaFenceHandler;
     use rutabaga_gfx::RUTABAGA_CAPSET_CROSS_DOMAIN;
+    use rutabaga_gfx::RUTABAGA_PIPE_BIND_RENDER_TARGET;
+    use rutabaga_gfx::RUTABAGA_PIPE_TEXTURE_2D;
     use smallvec::smallvec;
+    use vm_memory::DirtyBitmap;
 
     use super::*;
     use crate::virtio::gpu::protocol::virtio_gpu_cmd_submit;
@@ -2400,5 +2424,97 @@ mod tests {
             .borrow_mut()
             .flip_to(cursor_surface_3, cursor_import_3, None, None, None)
             .is_ok());
+    }
+
+    #[test]
+    fn transfer_read_marks_backing_dirty() {
+        let display = GpuDisplay::open_stub().unwrap();
+        let rutabaga = RutabagaBuilder::new(0, RutabagaFenceHandler::new(|_| {}))
+            .set_default_component(RutabagaComponentType::Rutabaga2D)
+            .build()
+            .unwrap();
+        let mut virtio_gpu = VirtioGpu::new(
+            display,
+            Vec::new(),
+            Arc::new(DisplayEvent::default()),
+            rutabaga,
+            Arc::new(Mutex::new(None)),
+            /* external_blob= */ false,
+            /* fixed_blob_mapping= */ false,
+            /* udmabuf= */ false,
+            /* snapshot_scratch_directory= */ None,
+        )
+        .unwrap();
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let resource_id = 1;
+        virtio_gpu
+            .resource_create_3d(
+                resource_id,
+                ResourceCreate3D {
+                    target: RUTABAGA_PIPE_TEXTURE_2D,
+                    format: 1,
+                    bind: RUTABAGA_PIPE_BIND_RENDER_TARGET,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    array_size: 1,
+                    last_level: 0,
+                    nr_samples: 0,
+                    flags: 0,
+                },
+            )
+            .unwrap();
+        virtio_gpu
+            .attach_backing(
+                resource_id,
+                &mem,
+                vec![(GuestAddress(0x2000), 512), (GuestAddress(0x4000), 512)],
+            )
+            .unwrap();
+
+        let (bitmap, shm) = DirtyBitmap::new_shm(64).unwrap();
+        let view = MemoryMappingBuilder::new(64)
+            .from_shared_memory(&shm)
+            .build()
+            .unwrap();
+        mem.dirty_log().set_bitmap(bitmap).unwrap();
+        mem.dirty_log().set_log_all_enabled(true).unwrap();
+
+        let is_dirty = |gpa: u64| {
+            let page = gpa / 4096;
+            let byte = view.read_obj::<u8>((page / 8) as usize).unwrap();
+            (byte & (1u8 << (page % 8))) != 0
+        };
+
+        // Reading into an explicit host buffer must not dirty guest backing memory.
+        let mut host_buf = vec![0u8; 1024];
+        virtio_gpu
+            .transfer_read(
+                0,
+                resource_id,
+                Transfer3D::new_2d(0, 0, 16, 16, 0),
+                Some(VolatileSlice::new(&mut host_buf)),
+            )
+            .unwrap();
+        assert!(!is_dirty(0x2000));
+        assert!(!is_dirty(0x4000));
+
+        // Failed `buf = None` transfer_read returns before marking attached backing dirty.
+        assert!(virtio_gpu
+            .transfer_read(0, resource_id, Transfer3D::new_2d(0, 0, 16, 16, 0), None)
+            .is_err());
+        assert!(!is_dirty(0x2000));
+        assert!(!is_dirty(0x4000));
+
+        // Successful backing write marks every attached backing iovec page dirty.
+        virtio_gpu.resources[&resource_id].mark_backing_dirty();
+        assert!(is_dirty(0x2000));
+        assert!(!is_dirty(0x3000));
+        assert!(is_dirty(0x4000));
+
+        virtio_gpu.detach_backing(resource_id).unwrap();
+        assert!(virtio_gpu.resources[&resource_id].backing_mem.is_none());
+        assert!(virtio_gpu.resources[&resource_id].backing_iovecs.is_none());
     }
 }
