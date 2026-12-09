@@ -6,15 +6,18 @@
 
 #![deny(missing_docs)]
 
+use std::num::Wrapping;
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::sync::atomic::compiler_fence;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 pub mod packed_descriptor_chain;
 mod packed_queue;
 pub mod split_descriptor_chain;
 mod split_queue;
-
-use std::num::Wrapping;
 
 use anyhow::bail;
 use anyhow::Context;
@@ -38,6 +41,62 @@ use vm_memory::GuestMemory;
 use crate::virtio::DescriptorChain;
 use crate::virtio::Interrupt;
 use crate::virtio::VIRTIO_MSI_NO_VECTOR;
+
+const VRING_LOG_DISABLED: u64 = u64::MAX;
+
+/// Shared atomic state controlling `VHOST_VRING_F_LOG` dirty logging for a single virtqueue.
+///
+/// Stores the guest physical log base address when enabled, or `u64::MAX` when per-vring dirty
+/// logging is disabled.
+#[derive(Debug)]
+pub struct VringDirtyLog(AtomicU64);
+
+impl Default for VringDirtyLog {
+    fn default() -> Self {
+        Self(AtomicU64::new(VRING_LOG_DISABLED))
+    }
+}
+
+impl VringDirtyLog {
+    /// Enables per-vring dirty logging at `gpa`, or updates the address if already enabled.
+    ///
+    /// On a disabled-to-enabled transition, synchronizes worker threads via
+    /// [`vm_memory::DirtyLog::synchronize_workers`] and rolls back to disabled on failure.
+    pub fn set(&self, gpa: u64) -> std::io::Result<()> {
+        if gpa == VRING_LOG_DISABLED {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "vring dirty log address cannot be u64::MAX",
+            ));
+        }
+        let prev = self.0.swap(gpa, Ordering::Release);
+        if prev == VRING_LOG_DISABLED {
+            if let Err(e) = vm_memory::DirtyLog::synchronize_workers() {
+                self.0.store(VRING_LOG_DISABLED, Ordering::Release);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Disables per-vring dirty logging.
+    pub fn disable(&self) {
+        self.0.store(VRING_LOG_DISABLED, Ordering::Release);
+    }
+
+    /// Returns the configured per-vring dirty-log guest physical base address, or `None` if
+    /// disabled.
+    #[inline]
+    pub fn get(&self) -> Option<GuestAddress> {
+        compiler_fence(Ordering::SeqCst);
+        let gpa = self.0.load(Ordering::Acquire);
+        if gpa == VRING_LOG_DISABLED {
+            None
+        } else {
+            Some(GuestAddress(gpa))
+        }
+    }
+}
 
 fn validate_queue_area(
     mem: &GuestMemory,
@@ -109,6 +168,9 @@ pub struct QueueConfig {
 
     /// Initial used ring index when the queue is activated.
     next_used: Wrapping<u16>,
+
+    /// Shared per-vring dirty-log state configured via `VHOST_VRING_F_LOG`.
+    vring_log: Arc<VringDirtyLog>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,7 +207,13 @@ impl QueueConfig {
             acked_features: 0,
             next_used: Wrapping(0),
             next_avail: Wrapping(0),
+            vring_log: Arc::default(),
         }
+    }
+
+    /// Returns the per-vring dirty-log handle shared with the activated queue.
+    pub fn vring_log(&self) -> &Arc<VringDirtyLog> {
+        &self.vring_log
     }
 
     /// Returns the maximum size of this queue.
@@ -328,6 +396,7 @@ impl QueueConfig {
         self.next_avail = Wrapping(0);
         self.next_used = Wrapping(0);
         self.acked_features = 0;
+        self.vring_log.disable();
     }
 
     /// Take snapshot of queue configuration
@@ -365,6 +434,7 @@ impl QueueConfig {
         self.used_ring = snap.used_ring;
         self.next_avail = snap.next_avail;
         self.next_used = snap.next_used;
+        self.vring_log = Arc::default();
         Ok(())
     }
 }
@@ -495,9 +565,23 @@ impl Queue {
         interrupt: Interrupt,
     ) -> anyhow::Result<Queue> {
         if queue_config.acked_features & 1 << VIRTIO_F_RING_PACKED != 0 {
-            PackedQueue::restore(queue_value, mem, event, interrupt).map(Queue::PackedVirtQueue)
+            PackedQueue::restore(
+                queue_value,
+                mem,
+                event,
+                interrupt,
+                queue_config.vring_log.clone(),
+            )
+            .map(Queue::PackedVirtQueue)
         } else {
-            SplitQueue::restore(queue_value, mem, event, interrupt).map(Queue::SplitVirtQueue)
+            SplitQueue::restore(
+                queue_value,
+                mem,
+                event,
+                interrupt,
+                queue_config.vring_log.clone(),
+            )
+            .map(Queue::SplitVirtQueue)
         }
     }
 

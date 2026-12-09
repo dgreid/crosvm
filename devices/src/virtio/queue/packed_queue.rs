@@ -8,6 +8,7 @@ use std::num::Wrapping;
 use std::sync::atomic::fence;
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use anyhow::bail;
 use anyhow::Result;
@@ -31,6 +32,7 @@ use crate::virtio::queue::packed_descriptor_chain::PackedDescriptorChain;
 use crate::virtio::queue::packed_descriptor_chain::PackedNotificationType;
 use crate::virtio::queue::packed_descriptor_chain::RING_EVENT_FLAGS_DESC;
 use crate::virtio::queue::validate_queue_area;
+use crate::virtio::queue::VringDirtyLog;
 use crate::virtio::Interrupt;
 use crate::virtio::QueueConfig;
 
@@ -112,6 +114,8 @@ pub struct PackedQueue {
 
     // Read-only by the device, Includes information for reducing the number of driver events
     driver_event_suppression: GuestAddress,
+
+    vring_log: Arc<VringDirtyLog>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,6 +172,7 @@ impl PackedQueue {
             avail_index: PackedQueueIndex::default(),
             use_index: PackedQueueIndex::default(),
             signalled_used_index: PackedQueueIndex::default(),
+            vring_log: config.vring_log().clone(),
         })
     }
 
@@ -226,6 +231,11 @@ impl PackedQueue {
         self.mem
             .write_obj_at_addr_volatile(event, self.device_event_suppression)
             .unwrap();
+        if let Some(log_base) = self.vring_log.get() {
+            self.mem
+                .dirty_log()
+                .mark_vring_dirty(log_base.0, size_of::<PackedDescEvent>());
+        }
     }
 
     // Get the driver event suppression.
@@ -327,8 +337,10 @@ impl PackedQueue {
                 flags |= VIRTQ_DESC_F_WRITE;
             }
 
+            let used_elem_index = self.use_index.index.0;
+
             // SAFETY: `desc_ptr` is always a valid pointer
-            let desc_ptr = unsafe { desc_table_ptr.add(usize::from(self.use_index.index.0)) };
+            let desc_ptr = unsafe { desc_table_ptr.add(usize::from(used_elem_index)) };
 
             // SAFETY: `desc_ptr` is always a valid pointer
             unsafe {
@@ -347,6 +359,26 @@ impl PackedQueue {
             desc_flags_atomic.store(u16::to_le(flags), Ordering::Relaxed);
 
             self.use_index.add_index(desc_chain.count, self.size());
+
+            if self.mem.dirty_log().is_enabled() {
+                if len > 0 {
+                    let mut remaining = len as usize;
+                    for region in &desc_chain.writable_regions {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let dirty_len = remaining.min(region.len);
+                        self.mem.mark_dirty(GuestAddress(region.offset), dirty_len);
+                        remaining -= dirty_len;
+                    }
+                }
+                if let Some(desc_addr) = self
+                    .desc_table
+                    .checked_add(u64::from(used_elem_index) * size_of::<PackedDesc>() as u64)
+                {
+                    self.mem.mark_dirty(desc_addr, size_of::<PackedDesc>());
+                }
+            }
         }
     }
 
@@ -415,6 +447,7 @@ impl PackedQueue {
         _mem: &GuestMemory,
         _event: Event,
         _interrupt: Interrupt,
+        _vring_log: Arc<VringDirtyLog>,
     ) -> Result<PackedQueue> {
         bail!("Restore for packed virtqueue not implemented.");
     }
@@ -422,10 +455,13 @@ impl PackedQueue {
 
 #[cfg(test)]
 mod tests {
+    use base::MemoryMapping;
+    use base::MemoryMappingBuilder;
     use data_model::Le16;
     use data_model::Le32;
     use data_model::Le64;
     use virtio_sys::virtio_config::VIRTIO_F_RING_PACKED;
+    use vm_memory::DirtyBitmap;
 
     use super::*;
     use crate::virtio::descriptor_chain::VIRTQ_DESC_F_NEXT;
@@ -618,5 +654,108 @@ mod tests {
             msg.contains("descriptor table is not in guest memory"),
             "{msg}"
         );
+    }
+
+    const DIRTY_PAGE_SIZE: u64 = 4096;
+
+    fn enable_dirty_log(mem: &GuestMemory, bitmap_bytes: usize, log_all: bool) -> MemoryMapping {
+        let (bitmap, shm) = DirtyBitmap::new_shm(bitmap_bytes).unwrap();
+        let view = MemoryMappingBuilder::new(bitmap_bytes)
+            .from_shared_memory(&shm)
+            .build()
+            .unwrap();
+        mem.dirty_log().set_bitmap(bitmap).unwrap();
+        mem.dirty_log().set_log_all_enabled(log_all).unwrap();
+        view
+    }
+
+    fn is_gpa_dirty(view: &MemoryMapping, gpa: u64) -> bool {
+        let page = gpa / DIRTY_PAGE_SIZE;
+        let byte = view.read_obj::<u8>((page / 8) as usize).unwrap();
+        (byte & (1u8 << (page % 8))) != 0
+    }
+
+    #[test]
+    fn packed_queue_dirty_log_desc_table_and_event_suppression() {
+        // Place `desc_table` at 0x1ff0 (16-byte aligned): slot 0 sits on page 1 (0x1ff0), while
+        // slot 2 sits on page 2 (0x2010).
+        let desc_table = GuestAddress(0x1ff0);
+        let driver_event = GuestAddress(0x3000);
+        let device_event = GuestAddress(0x4000);
+        let log_base: u64 = 0x6000;
+        let buf_ro = GuestAddress(0x8000);
+        let buf_rw0 = GuestAddress(0x9000);
+        let buf_rw1 = GuestAddress(0xa000);
+
+        let mem = GuestMemory::new(&[(GuestAddress(0), GUEST_MEMORY_SIZE)]).unwrap();
+        let write_packed_desc = |slot: u16, addr: GuestAddress, id: u16, flags: u16| {
+            let desc = PackedDesc {
+                addr: Le64::from(addr.0),
+                len: Le32::from(64u32),
+                id: Le16::from(id),
+                flags: Le16::from(flags | VIRTQ_DESC_F_AVAIL),
+            };
+            mem.write_obj_at_addr(
+                desc,
+                desc_table.unchecked_add(u64::from(slot) * size_of::<PackedDesc>() as u64),
+            )
+            .unwrap();
+        };
+
+        // Chain A: 2 descriptors (slot 0 readable, slot 1 writable).
+        write_packed_desc(0, buf_ro, 1, VIRTQ_DESC_F_NEXT);
+        write_packed_desc(1, buf_rw0, 1, VIRTQ_DESC_F_WRITE);
+        // Chain B: 1 writable descriptor at slot 2.
+        write_packed_desc(2, buf_rw1, 2, VIRTQ_DESC_F_WRITE);
+
+        let features = (1u64 << VIRTIO_RING_F_EVENT_IDX) | (1u64 << VIRTIO_F_RING_PACKED);
+        let mut config = QueueConfig::new(QUEUE_SIZE, features);
+        config.set_desc_table(desc_table);
+        config.set_avail_ring(driver_event);
+        config.set_used_ring(device_event);
+        config.ack_features(features);
+        config.set_ready(true);
+        config.vring_log().set(log_base).unwrap();
+
+        let mut queue = match config
+            .activate(&mem, Event::new().unwrap(), Interrupt::new_for_test())
+            .unwrap()
+        {
+            Queue::PackedVirtQueue(q) => q,
+            _ => panic!("expected packed queue"),
+        };
+
+        // `set_avail_event` marks `log_base` even when `VHOST_F_LOG_ALL` is disabled.
+        let bitmap = enable_dirty_log(&mem, 64, false);
+        let chain_a = queue.peek().unwrap();
+        queue.pop_peeked(&chain_a);
+        assert!(is_gpa_dirty(&bitmap, log_base));
+        assert!(!is_gpa_dirty(&bitmap, device_event.0));
+
+        // Enable `VHOST_F_LOG_ALL` and disable `vring_log`; completing chain A writes used elem at
+        // slot 0 (0x1ff0 -> page 1) and marks writable buffer `buf_rw0` (page 9), leaving page 2
+        // and the readable buffer `buf_ro` clean.
+        config.vring_log().disable();
+        mem.dirty_log().set_log_all_enabled(true).unwrap();
+        bitmap.write_slice(&[0u8; 64], 0).unwrap();
+
+        queue.add_used_with_bytes_written_batch(std::iter::once((chain_a, 64)));
+        assert!(is_gpa_dirty(&bitmap, 0x1000));
+        assert!(!is_gpa_dirty(&bitmap, 0x2000));
+        assert!(!is_gpa_dirty(&bitmap, buf_ro.0));
+        assert!(is_gpa_dirty(&bitmap, buf_rw0.0));
+
+        // Pop chain B (`set_avail_event` marks `device_event_suppression` at 0x4000) and complete
+        // it at `use_index == 2` (0x2010 -> page 2), verifying `used_elem_index` was captured
+        // before advancing `use_index`.
+        bitmap.write_slice(&[0u8; 64], 0).unwrap();
+        let chain_b = queue.peek().unwrap();
+        queue.pop_peeked(&chain_b);
+        assert!(is_gpa_dirty(&bitmap, device_event.0));
+
+        queue.add_used_with_bytes_written_batch(std::iter::once((chain_b, 32)));
+        assert!(!is_gpa_dirty(&bitmap, 0x1000));
+        assert!(is_gpa_dirty(&bitmap, 0x2000));
+        assert!(is_gpa_dirty(&bitmap, buf_rw1.0));
     }
 }
