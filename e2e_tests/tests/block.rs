@@ -529,6 +529,25 @@ impl CloudHypervisorVm {
         })
     }
 
+    fn spawn_empty(name: &'static str, binary: &Path, api_socket: &Path) -> Result<Self> {
+        let mut command = Command::new(binary);
+        command
+            .arg("--api-socket")
+            .arg(api_socket)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        println!("$ {command:?}");
+
+        Ok(Self {
+            name,
+            process: Some(
+                command
+                    .spawn()
+                    .context("failed to start destination Cloud Hypervisor")?,
+            ),
+        })
+    }
+
     fn check_running(&mut self) -> Result<()> {
         if let Some(status) = self
             .process
@@ -543,6 +562,48 @@ impl CloudHypervisorVm {
             );
         }
         Ok(())
+    }
+
+    fn wait_exit(mut self, timeout: Duration) -> Result<()> {
+        let mut process = self
+            .process
+            .take()
+            .expect("Cloud Hypervisor process is missing");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = process
+                .try_wait()
+                .context("failed waiting for Cloud Hypervisor exit")?
+            {
+                let output = process.wait_with_output()?;
+                println!(
+                    "Cloud Hypervisor ({}) stdout:\n{}",
+                    self.name,
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                println!(
+                    "Cloud Hypervisor ({}) stderr:\n{}",
+                    self.name,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if !status.success() {
+                    bail!(
+                        "Cloud Hypervisor ({}) exited with failure: {status}",
+                        self.name
+                    );
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = process.kill();
+                let _ = process.wait();
+                bail!(
+                    "timed out waiting for Cloud Hypervisor ({}) to exit",
+                    self.name
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn connect_serial(&mut self, socket: &Path, timeout: Duration) -> Result<UnixStream> {
@@ -774,6 +835,287 @@ fn cloud_hypervisor_vhost_user_blk_snapshot_restore() -> Result<()> {
             Duration::from_secs(30),
         )
         .context("restored guest failed raw or QCOW2 SHA-256 verification")?;
+
+    drop(restored_serial);
+    drop(restored_vm);
+    restored_backend.wait_with_output()?;
+    Ok(())
+}
+
+/// Boots Cloud Hypervisor against `crosvm devices --block vhost=<sock>,path=<raw>,lock=false`,
+/// runs precopy live migration (`vm.receive-migration` + `vm.send-migration`) under continuous
+/// guest direct I/O (`VHOST_F_LOG_ALL` + `LOG_SHMFD`), and then snapshots and restores the
+/// migrated VM while verifying SHA-256 checksums across each transition.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires a Cloud Hypervisor checkout and local KVM access"]
+fn cloud_hypervisor_vhost_user_blk_live_migration() -> Result<()> {
+    let cloud_hypervisor = cloud_hypervisor_binary()?;
+    let kernel = prebuilt_path("CROSVM_CARGO_TEST_KERNEL_IMAGE", "guest-bzimage")?;
+    let rootfs = prebuilt_path("CROSVM_CARGO_TEST_ROOTFS_IMAGE", "guest-rootfs")?;
+    let test_dir = TempDir::new().context("failed to create test directory")?;
+    let root_disk = prepare_writable_root_disk(&rootfs, test_dir.path())?;
+    let vhost_user_socket = test_dir.path().join("vhost-user.sock");
+
+    let src_api_socket = test_dir.path().join("src-api.sock");
+    let serial_socket = test_dir.path().join("serial.sock");
+    let snapshot_dir = test_dir.path().join("snapshot");
+    fs::create_dir(&snapshot_dir).context("failed to create snapshot directory")?;
+
+    let mut src_backend = VhostUserBackend::new(create_vu_block_devices_unlocked_config(&[(
+        &vhost_user_socket,
+        &root_disk,
+    )]))?;
+    wait_for_path(&vhost_user_socket, Duration::from_secs(5))?;
+
+    let mut src_vm = CloudHypervisorVm::spawn_boot(
+        "source",
+        &cloud_hypervisor,
+        &kernel,
+        &[&vhost_user_socket],
+        &serial_socket,
+        &src_api_socket,
+    )?;
+    let mut src_serial = src_vm.connect_serial(&serial_socket, Duration::from_secs(10))?;
+
+    src_vm
+        .read_until(&mut src_serial, "# ", Duration::from_secs(60))
+        .context("source guest did not boot to a shell prompt")?;
+    CloudHypervisorVm::write_serial(&mut src_serial, "stty -echo\n")?;
+    src_vm.read_until(&mut src_serial, "# ", Duration::from_secs(5))?;
+
+    CloudHypervisorVm::write_serial(
+        &mut src_serial,
+        "rm -f /mig-io.stop /mig-io.done /mig-io.fail /mig-io.iters; \
+         dd if=/dev/urandom of=/mig-seed.bin bs=4K count=512 oflag=direct status=none && \
+         set -- $(sha256sum /mig-seed.bin) && echo \"$1\" > /mig-seed.sha256 && \
+         ( \
+           i=0; \
+           while [ ! -f /mig-io.stop ]; do \
+             dd if=/mig-seed.bin of=/mig-work.bin bs=4K count=512 oflag=direct status=none || { touch /mig-io.fail; break; }; \
+             dd if=/mig-work.bin of=/dev/null bs=4K count=512 iflag=direct status=none || { touch /mig-io.fail; break; }; \
+             i=$((i + 1)); \
+             echo \"$i\" > /mig-io.iters; \
+           done; \
+           set -- $(sha256sum /mig-work.bin); echo \"$1\" > /mig-work.sha256; \
+           sync; \
+           touch /mig-io.done; \
+         ) & \
+         while [ ! -s /mig-io.iters ]; do sleep 1; done; \
+         echo CROSVM_MIG_IO_ACTIVE\n",
+    )?;
+    src_vm
+        .read_until(
+            &mut src_serial,
+            "CROSVM_MIG_IO_ACTIVE",
+            Duration::from_secs(30),
+        )
+        .context("guest direct-I/O workload did not start before live migration")?;
+
+    let dest_api_socket = test_dir.path().join("dest-api.sock");
+    let dest_serial_socket = test_dir.path().join("dest-serial.sock");
+    let mig_socket = test_dir.path().join("migration.sock");
+    let _ = fs::remove_file(&serial_socket);
+
+    let mut dest_vm = CloudHypervisorVm::spawn_empty("dest", &cloud_hypervisor, &dest_api_socket)?;
+    wait_for_path(&dest_api_socket, Duration::from_secs(10))?;
+
+    let receive_api_socket = dest_api_socket.clone();
+    let receive_mig_socket = mig_socket.clone();
+    let receive_serial_socket = dest_serial_socket.clone();
+    let receive_handle = thread::spawn(move || {
+        cloud_hypervisor_api_put(
+            &receive_api_socket,
+            "vm.receive-migration",
+            Some(&serde_json::json!({
+                "receiver_url": format!("unix:{}", receive_mig_socket.display()),
+                "serial": {
+                    "mode": "Socket",
+                    "socket": receive_serial_socket.display().to_string(),
+                },
+            })),
+            Duration::from_secs(120),
+        )
+    });
+    wait_for_path(&mig_socket, Duration::from_secs(10))?;
+
+    let primary_serial_path = dest_serial_socket.clone();
+    let fallback_serial_path = serial_socket.clone();
+    let dest_serial_handle = thread::spawn(move || -> Result<(UnixStream, PathBuf)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            for candidate in [&primary_serial_path, &fallback_serial_path] {
+                if candidate.exists() {
+                    if let Ok(stream) = UnixStream::connect(candidate) {
+                        return Ok((stream, candidate.clone()));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for destination serial socket");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+
+    let handoff_socket = vhost_user_socket.clone();
+    let handoff_disk = root_disk.clone();
+    let handoff_handle = thread::spawn(move || -> Result<VhostUserBackend> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if src_backend.try_wait()?.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for source vhost-user-blk backend to exit during migration"
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        src_backend.wait_with_output()?;
+        let _ = fs::remove_file(&handoff_socket);
+        let dest_backend = VhostUserBackend::new(create_vu_block_devices_unlocked_config(&[(
+            &handoff_socket,
+            &handoff_disk,
+        )]))?;
+        wait_for_path(&handoff_socket, Duration::from_secs(5))?;
+        Ok(dest_backend)
+    });
+
+    cloud_hypervisor_api_put(
+        &src_api_socket,
+        "vm.send-migration",
+        Some(&serde_json::json!({
+            "destination_url": format!("unix:{}", mig_socket.display()),
+        })),
+        Duration::from_secs(120),
+    )
+    .context("failed to initiate precopy live migration")?;
+
+    receive_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("receive-migration thread panicked"))?
+        .context("destination vm.receive-migration failed")?;
+    let dest_backend = handoff_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("vhost-user backend handoff thread panicked"))?
+        .context("failed to hand off vhost-user-blk backend during migration")?;
+
+    drop(src_serial);
+    src_vm
+        .wait_exit(Duration::from_secs(30))
+        .context("source VM did not exit cleanly after live migration")?;
+
+    let (mut dest_serial, active_serial_socket) = dest_serial_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("destination serial connect thread panicked"))?
+        .context("failed to connect to migrated VM serial console")?;
+    CloudHypervisorVm::write_serial(&mut dest_serial, "\n")?;
+    dest_vm
+        .read_until(&mut dest_serial, "# ", Duration::from_secs(15))
+        .context("migrated guest did not respond on destination serial console")?;
+    CloudHypervisorVm::write_serial(
+        &mut dest_serial,
+        "touch /mig-io.stop; \
+         while [ ! -f /mig-io.done ]; do sleep 1; done; \
+         if [ -e /mig-io.fail ]; then echo CROSVM_MIGRATION_FAIL; \
+         elif cmp -s /mig-seed.sha256 /mig-work.sha256 && \
+              dd if=/mig-work.bin of=/post-mig.bin bs=4K count=512 iflag=direct oflag=direct status=none && \
+              set -- $(sha256sum /post-mig.bin) && [ \"$1\" = \"$(cat /mig-seed.sha256)\" ]; then \
+           echo CROSVM_MIGRATION_PASS; \
+         else \
+           echo CROSVM_MIGRATION_FAIL; \
+         fi; \
+         echo CROSVM_MIGRATION_DONE\n",
+    )?;
+    let mig_output = dest_vm
+        .read_until(
+            &mut dest_serial,
+            "CROSVM_MIGRATION_DONE",
+            Duration::from_secs(60),
+        )
+        .context("migrated guest did not complete post-migration verification")?;
+    if !mig_output.contains("CROSVM_MIGRATION_PASS") {
+        bail!("post-migration SHA-256 / direct-I/O verification failed:\n{mig_output}");
+    }
+
+    CloudHypervisorVm::write_serial(
+        &mut dest_serial,
+        "set -e; \
+         dd if=/dev/urandom of=/snap-data.bin bs=4K count=512 oflag=direct status=none; \
+         sha256sum /snap-data.bin > /snap-data.sha256; \
+         sync; \
+         echo CROSVM_SNAP_READY\n",
+    )?;
+    dest_vm
+        .read_until(
+            &mut dest_serial,
+            "CROSVM_SNAP_READY",
+            Duration::from_secs(30),
+        )
+        .context("migrated guest failed to prepare snapshot payload")?;
+
+    cloud_hypervisor_api_put(&dest_api_socket, "vm.pause", None, Duration::from_secs(30))
+        .context("failed to pause migrated VM")?;
+    cloud_hypervisor_api_put(
+        &dest_api_socket,
+        "vm.snapshot",
+        Some(&serde_json::json!({
+            "destination_url": format!("file://{}", snapshot_dir.display()),
+        })),
+        Duration::from_secs(60),
+    )
+    .context("failed to snapshot migrated VM")?;
+
+    drop(dest_serial);
+    drop(dest_vm);
+    dest_backend.wait_with_output()?;
+
+    let _ = fs::remove_file(&vhost_user_socket);
+    let _ = fs::remove_file(&active_serial_socket);
+    let restored_backend = VhostUserBackend::new(create_vu_block_devices_unlocked_config(&[(
+        &vhost_user_socket,
+        &root_disk,
+    )]))?;
+    wait_for_path(&vhost_user_socket, Duration::from_secs(5))?;
+
+    let restored_api_socket = test_dir.path().join("restored-api.sock");
+    let mut restored_vm = CloudHypervisorVm::spawn_restore(
+        "restored",
+        &cloud_hypervisor,
+        &snapshot_dir,
+        &restored_api_socket,
+    )?;
+    let mut restored_serial =
+        restored_vm.connect_serial(&active_serial_socket, Duration::from_secs(10))?;
+
+    cloud_hypervisor_api_put(
+        &restored_api_socket,
+        "vm.resume",
+        None,
+        Duration::from_secs(30),
+    )
+    .context("failed to resume restored VM")?;
+
+    CloudHypervisorVm::write_serial(&mut restored_serial, "\n")?;
+    restored_vm
+        .read_until(&mut restored_serial, "# ", Duration::from_secs(15))
+        .context("restored guest did not respond on serial console")?;
+    CloudHypervisorVm::write_serial(
+        &mut restored_serial,
+        "sha256sum -c /snap-data.sha256 && \
+         cmp -s /mig-seed.sha256 /mig-work.sha256 && \
+         dd if=/snap-data.bin of=/dev/null bs=4K iflag=direct status=none && \
+         echo CROSVM_RESTORE_PASS\n",
+    )?;
+    restored_vm
+        .read_until(
+            &mut restored_serial,
+            "CROSVM_RESTORE_PASS",
+            Duration::from_secs(30),
+        )
+        .context("restored guest failed SHA-256 / direct-I/O check")?;
 
     drop(restored_serial);
     drop(restored_vm);

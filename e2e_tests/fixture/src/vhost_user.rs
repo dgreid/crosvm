@@ -129,6 +129,15 @@ impl VhostUserBackend {
         })
     }
 
+    /// Checks whether the backend child process has exited without blocking.
+    pub fn try_wait(&mut self) -> Result<Option<process::ExitStatus>> {
+        Ok(self
+            .process
+            .as_mut()
+            .expect("vhost-user backend process is missing")
+            .try_wait()?)
+    }
+
     /// Waits for the backend process to exit cleanly and returns its captured output.
     pub fn wait_with_output(mut self) -> Result<process::Output> {
         let output = self
