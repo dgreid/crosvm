@@ -673,18 +673,20 @@ impl Reactor for UringReactor {
         // docs). That means all the `RegisteredSource::ex` will fail to upgrade and so no more IO
         // work can be submitted.
 
-        // Submit cancellations for all operations
-        #[allow(clippy::needless_collect)]
-        let ops: Vec<_> = self
-            .ring
-            .lock()
-            .ops
-            .iter_mut()
-            .filter_map(|op| match op.1 {
-                OpStatus::Pending(data) if !data.canceled => Some(op.0),
-                _ => None,
-            })
-            .collect();
+        // Submit cancellations for all pending operations and drop any unpolled completed
+        // operations (no strong executor references remain, so no waiter can retrieve them).
+        let mut ops = Vec::new();
+        {
+            let mut ring = self.ring.lock();
+            ring.ops.retain(|token, op| match op {
+                OpStatus::Completed(_) => false,
+                OpStatus::Pending(data) if !data.canceled => {
+                    ops.push(token);
+                    true
+                }
+                _ => true,
+            });
+        }
         for token in ops {
             self.cancel_operation(WakerToken(token));
         }
@@ -1237,5 +1239,51 @@ mod tests {
         done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("executor drop hung after wake() hit NoSpace");
+    }
+
+    #[test]
+    fn drop_drains_unpolled_completed_ops() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let (rx, mut tx) = base::pipe().expect("Pipe failed");
+        tx.write_all(&[0x5a]).expect("write failed");
+
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let rx_source = ex
+            .reactor
+            .register_source(&ex, &rx)
+            .expect("register source failed");
+        let bm = Arc::new(VecIoWrapper::from(vec![0u8; 8])) as Arc<dyn BackingMemory + Send + Sync>;
+        let pending_op = rx_source
+            .start_read_to_mem(None, bm, [MemRegion { offset: 0, len: 1 }])
+            .expect("failed to start read");
+
+        // Drive wait_for_work() until the read transitions to OpStatus::Completed, without polling
+        // or dropping `pending_op` before `ex` is dropped.
+        let token = pending_op.waker_token.as_ref().unwrap().0;
+        ex.run_until(futures::future::poll_fn(|_| {
+            if matches!(
+                ex.reactor.ring.lock().ops.get(token),
+                Some(OpStatus::Completed(_))
+            ) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
+        .expect("failed to drive read to Completed");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ex);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("executor drop hung with unpolled OpStatus::Completed entry");
+
+        drop(pending_op);
     }
 }
