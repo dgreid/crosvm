@@ -512,17 +512,21 @@ impl UringReactor {
         })
     }
 
-    fn submit_cancel_async(&self, token: usize) -> Result<WakerToken> {
+    fn submit_cancel_async(&self, token: usize) -> Result<()> {
         let mut ring = self.ring.lock();
-        let entry = ring.ops.vacant_entry();
-        let next_op_token = entry.key();
-        self.ctx
-            .async_cancel(usize_to_u64(token), usize_to_u64(next_op_token))
-            .map_err(Error::SubmittingOp)?;
+        if let Some(OpStatus::Pending(data)) = ring.ops.get(token) {
+            if data.canceled {
+                let entry = ring.ops.vacant_entry();
+                let next_op_token = entry.key();
+                self.ctx
+                    .async_cancel(usize_to_u64(token), usize_to_u64(next_op_token))
+                    .map_err(Error::SubmittingOp)?;
 
-        entry.insert(OpStatus::Nop);
+                entry.insert(OpStatus::Nop);
+            }
+        }
 
-        Ok(WakerToken(next_op_token))
+        Ok(())
     }
 
     fn submit_fsync(&self, source: &RegisteredSource) -> Result<WakerToken> {
@@ -673,22 +677,29 @@ impl Reactor for UringReactor {
         // docs). That means all the `RegisteredSource::ex` will fail to upgrade and so no more IO
         // work can be submitted.
 
-        // Submit cancellations for all pending operations and drop any unpolled completed
-        // operations (no strong executor references remain, so no waiter can retrieve them).
-        let mut ops = Vec::new();
+        // Drop any unpolled completed operations (no strong executor references remain, so no
+        // waiter can retrieve them) and collect every still-pending operation to cancel—including
+        // ones already marked `canceled` whose earlier best-effort `submit_cancel_async` may have
+        // failed with `NoSpace`.
+        let mut to_cancel = Vec::new();
+        let mut wakers = Vec::new();
         {
             let mut ring = self.ring.lock();
             ring.ops.retain(|token, op| match op {
                 OpStatus::Completed(_) => false,
-                OpStatus::Pending(data) if !data.canceled => {
-                    ops.push(token);
+                OpStatus::Pending(data) => {
+                    if let Some(waker) = data.waker.take() {
+                        wakers.push(waker);
+                    }
+                    data.canceled = true;
+                    to_cancel.push(token);
                     true
                 }
-                _ => true,
+                OpStatus::Nop => true,
             });
         }
-        for token in ops {
-            self.cancel_operation(WakerToken(token));
+        for waker in wakers {
+            waker.wake();
         }
 
         // Since the UringReactor is wrapped in an Arc it may end up being dropped from a different
@@ -696,13 +707,38 @@ impl Reactor for UringReactor {
         // references, just clear the thread id so that we don't panic.
         *self.thread_id.lock() = None;
 
-        // Make sure all pending uring operations are completed as kernel may try to write to
-        // memory that we may drop.
+        // Make sure all pending uring operations are cancelled and completed as the kernel may try
+        // to write to memory that we may drop. Flush the SQ ring whenever it fills so cancellations
+        // are not lost to NoSpace.
         //
         // This future doesn't use the waker, it assumes the future will always be polled after
         // processing other woken futures.
         // TODO: Find a more robust solution.
-        Box::pin(futures::future::poll_fn(|_cx| {
+        Box::pin(futures::future::poll_fn(move |_cx| {
+            while let Some(&token) = to_cancel.last() {
+                match self.submit_cancel_async(token) {
+                    Ok(()) => {
+                        to_cancel.pop();
+                    }
+                    Err(Error::SubmittingOp(io_uring::Error::NoSpace)) => {
+                        if let Err(e) = self.ctx.submit() {
+                            if !matches!(e, io_uring::Error::RingEnter(libc::EBUSY)) {
+                                warn!("Failed to submit io_uring cancellations on drop: {}", e);
+                            }
+                            return Poll::Pending;
+                        }
+                        if self.submit_cancel_async(token).is_err() {
+                            return Poll::Pending;
+                        }
+                        to_cancel.pop();
+                    }
+                    Err(e) => {
+                        warn!("Failed to queue io_uring cancellation on drop: {}", e);
+                        to_cancel.pop();
+                    }
+                }
+            }
+
             if self.ring.lock().ops.is_empty() {
                 Poll::Ready(())
             } else {
@@ -1285,5 +1321,126 @@ mod tests {
             .expect("executor drop hung with unpolled OpStatus::Completed entry");
 
         drop(pending_op);
+    }
+
+    #[test]
+    fn drop_cancels_more_than_ring_size_ops() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let (rx, _tx) = base::pipe().expect("Pipe failed");
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let rx_source = ex
+            .reactor
+            .register_source(&ex, &rx)
+            .expect("register source failed");
+        let bm = Arc::new(VecIoWrapper::from(vec![0u8; 8])) as Arc<dyn BackingMemory + Send + Sync>;
+
+        // Submit more than NUM_ENTRIES blocked pipe reads in two batches so they are all active in
+        // the kernel when on_executor_drop() runs.
+        let total = NUM_ENTRIES + 32;
+        let mut ops = Vec::with_capacity(total);
+        for i in 0..total {
+            if i == NUM_ENTRIES {
+                ex.reactor.ctx.submit().expect("submit batch 1 failed");
+            }
+            ops.push(
+                rx_source
+                    .start_read_to_mem(None, Arc::clone(&bm), [MemRegion { offset: 0, len: 1 }])
+                    .expect("failed to start read"),
+            );
+        }
+        ex.reactor.ctx.submit().expect("submit batch 2 failed");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ex);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("executor drop hung cancelling > NUM_ENTRIES pending ops");
+
+        drop(ops);
+    }
+
+    #[test]
+    fn drop_recancels_ops_whose_cancel_hit_no_space() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let (rx, _tx) = base::pipe().expect("Pipe failed");
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let rx_source = ex
+            .reactor
+            .register_source(&ex, &rx)
+            .expect("register source failed");
+        let bm = Arc::new(VecIoWrapper::from(vec![0u8; 8])) as Arc<dyn BackingMemory + Send + Sync>;
+
+        // Submit > NUM_ENTRIES blocked pipe reads, then drop all PendingOperations at once so
+        // cancel_operation() fills SQ with NUM_ENTRIES cancels and loses the rest to NoSpace while
+        // marking them canceled=true.
+        let total = NUM_ENTRIES + 32;
+        let mut ops = Vec::with_capacity(total);
+        for i in 0..total {
+            if i == NUM_ENTRIES {
+                ex.reactor.ctx.submit().expect("submit batch 1 failed");
+            }
+            ops.push(
+                rx_source
+                    .start_read_to_mem(None, Arc::clone(&bm), [MemRegion { offset: 0, len: 1 }])
+                    .expect("failed to start read"),
+            );
+        }
+        ex.reactor.ctx.submit().expect("submit batch 2 failed");
+        drop(ops);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ex);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("executor drop hung on ops whose earlier cancel_operation hit NoSpace");
+    }
+
+    #[test]
+    fn drop_cancels_full_unsubmitted_ring() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let (rx, _tx) = base::pipe().expect("Pipe failed");
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let rx_source = ex
+            .reactor
+            .register_source(&ex, &rx)
+            .expect("register source failed");
+        let bm = Arc::new(VecIoWrapper::from(vec![0u8; 8])) as Arc<dyn BackingMemory + Send + Sync>;
+
+        // Fill all NUM_ENTRIES SQ slots with blocked reads without submitting, so the very first
+        // cancel in on_executor_drop() hits NoSpace and must flush via ctx.submit().
+        let mut ops = Vec::with_capacity(NUM_ENTRIES);
+        for _ in 0..NUM_ENTRIES {
+            ops.push(
+                rx_source
+                    .start_read_to_mem(None, Arc::clone(&bm), [MemRegion { offset: 0, len: 1 }])
+                    .expect("failed to start read"),
+            );
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ex);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("executor drop hung when SQ ring was full of unsubmitted reads");
+
+        drop(ops);
     }
 }
