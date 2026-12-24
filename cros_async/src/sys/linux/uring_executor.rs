@@ -649,10 +649,14 @@ impl Reactor for UringReactor {
         let mut ring = self.ring.lock();
         let entry = ring.ops.vacant_entry();
         let next_op_token = entry.key();
-        if let Err(e) = self.ctx.add_nop(usize_to_u64(next_op_token)) {
-            warn!("Failed to add NOP for waking up executor: {}", e);
+        match self.ctx.add_nop(usize_to_u64(next_op_token)) {
+            Ok(()) => {
+                entry.insert(OpStatus::Nop);
+            }
+            Err(e) => {
+                warn!("Failed to add NOP for waking up executor: {}", e);
+            }
         }
-        entry.insert(OpStatus::Nop);
         mem::drop(ring);
 
         match self.ctx.submit() {
@@ -1188,5 +1192,50 @@ mod tests {
             Error::ExecutorGone => {}
             e => panic!("Unexpected error after dropping executor: {e}"),
         }
+    }
+
+    #[test]
+    fn wake_no_space_does_not_leak_nop() {
+        if !is_uring_stable() {
+            return;
+        }
+
+        let (rx, tx) = base::pipe().expect("Pipe failed");
+        let ex = RawExecutor::<UringReactor>::new().unwrap();
+        let rx_source = ex
+            .reactor
+            .register_source(&ex, &rx)
+            .expect("register source failed");
+        let bm = Arc::new(VecIoWrapper::from(vec![0u8; 8])) as Arc<dyn BackingMemory + Send + Sync>;
+
+        // Fill all NUM_ENTRIES SQ slots without submitting so wake()'s add_nop() fails with
+        // NoSpace.
+        let mut ops = Vec::with_capacity(NUM_ENTRIES);
+        for _ in 0..NUM_ENTRIES {
+            ops.push(
+                rx_source
+                    .start_read_to_mem(None, Arc::clone(&bm), [MemRegion { offset: 0, len: 1 }])
+                    .expect("failed to queue read"),
+            );
+        }
+
+        ex.reactor.wake();
+        assert_eq!(
+            ex.reactor.ring.lock().ops.len(),
+            NUM_ENTRIES,
+            "failed add_nop() in wake() must not insert a phantom OpStatus::Nop"
+        );
+
+        // Close write end so all queued reads complete with EOF and verify executor drop completes.
+        drop(tx);
+        drop(ops);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ex);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("executor drop hung after wake() hit NoSpace");
     }
 }
