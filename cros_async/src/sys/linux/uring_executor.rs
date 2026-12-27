@@ -512,17 +512,21 @@ impl UringReactor {
         })
     }
 
-    fn submit_cancel_async(&self, token: usize) -> Result<WakerToken> {
+    fn submit_cancel_async(&self, token: usize) -> Result<()> {
         let mut ring = self.ring.lock();
-        let entry = ring.ops.vacant_entry();
-        let next_op_token = entry.key();
-        self.ctx
-            .async_cancel(usize_to_u64(token), usize_to_u64(next_op_token))
-            .map_err(Error::SubmittingOp)?;
+        if let Some(OpStatus::Pending(data)) = ring.ops.get(token) {
+            if data.canceled {
+                let entry = ring.ops.vacant_entry();
+                let next_op_token = entry.key();
+                self.ctx
+                    .async_cancel(usize_to_u64(token), usize_to_u64(next_op_token))
+                    .map_err(Error::SubmittingOp)?;
 
-        entry.insert(OpStatus::Nop);
+                entry.insert(OpStatus::Nop);
+            }
+        }
 
-        Ok(WakerToken(next_op_token))
+        Ok(())
     }
 
     fn submit_fsync(&self, source: &RegisteredSource) -> Result<WakerToken> {
