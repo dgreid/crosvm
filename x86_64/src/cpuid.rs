@@ -51,8 +51,16 @@ pub const ECX_TOPO_TYPE_SHIFT: u32 = 8; // Topology Level type.
 pub const ECX_TOPO_SMT_TYPE: u32 = 1; // SMT type.
 pub const ECX_TOPO_CORE_TYPE: u32 = 2; // CORE type.
 pub const ECX_HCFC_PERF_SHIFT: u32 = 0; // Presence of IA32_MPERF and IA32_APERF.
+pub const ECX_CMP_LEGACY_SHIFT: u32 = 1; // AMD Core multi-processing legacy mode (0x80000001 ECX).
 pub const ECX_SVM_SHIFT: u32 = 2; // AMD SVM supported (extended leaf 0x80000001 ECX).
 pub const EAX_CPU_CORES_SHIFT: u32 = 26; // Index of cpu cores in the same physical package.
+const AMD_CACHE_TYPE_MASK: u32 = 0x1f;
+const AMD_CACHE_LEVEL_SHIFT: u32 = 5;
+const AMD_CACHE_LEVEL_MASK: u32 = 0x7;
+const AMD_CACHE_SHARING_SHIFT: u32 = 14;
+const AMD_CACHE_SHARING_MASK: u32 = 0xfff;
+const AMD_APIC_ID_SIZE_SHIFT: u32 = 12;
+const AMD_THREADS_PER_CORE_SHIFT: u32 = 8;
 pub const EDX_HYBRID_CPU_SHIFT: u32 = 15; // Hybrid. The processor is identified as a hybrid part.
 pub const EAX_HWP_SHIFT: u32 = 7; // Intel Hardware P-states.
 pub const EAX_HWP_NOTIFICATION_SHIFT: u32 = 8; // IA32_HWP_INTERRUPT MSR is supported
@@ -82,6 +90,8 @@ pub struct CpuIdContext {
     tsc_frequency: Option<u64>,
     /// CPU feature configurations.
     cpu_config: CpuConfigX86_64,
+    /// Detected CPU manufacturer (Intel, AMD, or Unknown).
+    manufacturer: CpuManufacturer,
     /// __cpuid_count or a fake function for test.
     cpuid_count: unsafe fn(u32, u32) -> CpuidResult,
     /// __cpuid or a fake function for test.
@@ -98,6 +108,7 @@ impl CpuIdContext {
         cpuid_count: unsafe fn(u32, u32) -> CpuidResult,
         cpuid: unsafe fn(u32) -> CpuidResult,
     ) -> CpuIdContext {
+        let manufacturer = cpu_manufacturer_from_fn(cpuid);
         CpuIdContext {
             vcpu_id,
             vcpu_count,
@@ -111,9 +122,29 @@ impl CpuIdContext {
                 None
             },
             cpu_config,
+            manufacturer,
             cpuid_count,
             cpuid,
         }
+    }
+
+    /// Returns `(threads_per_core, thread_shift, pkg_shift)` matching crosvm's
+    /// single-package topology used across Intel (`0x4`, `0xB`, `0x1F`) and
+    /// AMD (`0x80000008`, `0x8000001D`, `0x8000001E`) leaves.
+    fn package_topology(&self) -> (u32, u32, u32) {
+        let pkg_shift = if self.vcpu_count <= 1 {
+            0
+        } else {
+            u32::BITS - ((self.vcpu_count - 1) as u32).leading_zeros()
+        };
+        let (threads_per_core, thread_shift) = if self.cpu_config.no_smt || self.vcpu_count <= 1 {
+            (1, 0)
+        } else if self.vcpu_count % 2 == 0 {
+            (2, 1)
+        } else {
+            (self.vcpu_count as u32, pkg_shift)
+        };
+        (threads_per_core, thread_shift, pkg_shift)
     }
 }
 
@@ -282,28 +313,15 @@ pub fn adjust_cpuid(entry: &mut CpuIdEntry, ctx: &CpuIdContext) {
             // Extended topology enumeration / V2 Extended topology enumeration
             // NOTE: these will need to be split if any of the fields that differ between
             // the two versions are to be set.
-            // On AMD, these leaves are not used, so it is currently safe to leave in.
+            // AMD topology is configured separately via leaves 0x80000008 / 0x8000001E.
+            let (threads_per_core, thread_shift, pkg_shift) = ctx.package_topology();
             entry.cpuid.edx = ctx.vcpu_id as u32; // x2APIC ID
             if entry.index == 0 {
-                if ctx.cpu_config.no_smt || (ctx.vcpu_count == 1) {
-                    // Make it so that all VCPUs appear as different,
-                    // non-hyperthreaded cores on the same package.
-                    entry.cpuid.eax = 0; // Shift to get id of next level
-                    entry.cpuid.ebx = 1; // Number of logical cpus at this level
-                } else if ctx.vcpu_count % 2 == 0 {
-                    // Each core has 2 hyperthreads
-                    entry.cpuid.eax = 1; // Shift to get id of next level
-                    entry.cpuid.ebx = 2; // Number of logical cpus at this level
-                } else {
-                    // One core contain all the vcpu_count hyperthreads
-                    let cpu_bits: u32 = 32 - ((ctx.vcpu_count - 1) as u32).leading_zeros();
-                    entry.cpuid.eax = cpu_bits; // Shift to get id of next level
-                    entry.cpuid.ebx = ctx.vcpu_count as u32; // Number of logical cpus at this level
-                }
+                entry.cpuid.eax = thread_shift; // Shift to get id of next level
+                entry.cpuid.ebx = threads_per_core & 0xffff; // Number of logical cpus at this level
                 entry.cpuid.ecx = (ECX_TOPO_SMT_TYPE << ECX_TOPO_TYPE_SHIFT) | entry.index;
             } else if entry.index == 1 {
-                let cpu_bits: u32 = 32 - ((ctx.vcpu_count - 1) as u32).leading_zeros();
-                entry.cpuid.eax = cpu_bits;
+                entry.cpuid.eax = pkg_shift;
                 // Number of logical cpus at this level
                 entry.cpuid.ebx = (ctx.vcpu_count as u32) & 0xffff;
                 entry.cpuid.ecx = (ECX_TOPO_CORE_TYPE << ECX_TOPO_TYPE_SHIFT) | entry.index;
@@ -317,6 +335,58 @@ pub fn adjust_cpuid(entry: &mut CpuIdEntry, ctx: &CpuIdContext) {
             // Hide AMD SVM (nested virtualization) from the guest when off.
             if ctx.cpu_config.nested == NestedMode::Off {
                 entry.cpuid.ecx &= !(1 << ECX_SVM_SHIFT);
+            }
+            if ctx.manufacturer == CpuManufacturer::Amd && !ctx.cpu_config.host_cpu_topology {
+                if ctx.vcpu_count > 1 {
+                    entry.cpuid.ecx |= 1 << ECX_CMP_LEGACY_SHIFT;
+                } else {
+                    entry.cpuid.ecx &= !(1 << ECX_CMP_LEGACY_SHIFT);
+                }
+            }
+        }
+        0x80000008 => {
+            if ctx.manufacturer == CpuManufacturer::Amd && !ctx.cpu_config.host_cpu_topology {
+                // Place all vCPUs in a single physical package while preserving PerfTscSize[17:16]:
+                // ECX[7:0]   = NC (number of threads in package - 1)
+                // ECX[15:12] = ApicIdSize (bit width of package APIC IDs)
+                entry.cpuid.ecx &= !0xffff;
+                if ctx.vcpu_count > 1 {
+                    let (_, _, pkg_shift) = ctx.package_topology();
+                    let nc = ((ctx.vcpu_count - 1) as u32).min(0xff);
+                    entry.cpuid.ecx |= (pkg_shift.min(0xf) << AMD_APIC_ID_SIZE_SHIFT) | nc;
+                }
+            }
+        }
+        0x8000001D => {
+            if ctx.manufacturer == CpuManufacturer::Amd
+                && !ctx.cpu_config.host_cpu_topology
+                && (entry.cpuid.eax & AMD_CACHE_TYPE_MASK) != 0
+            {
+                // Set NumSharingCache: threads_per_core - 1 for L1/L2, full package
+                // (vcpu_count - 1) for L3+ so asymmetric host CCXs don't diverge.
+                let (threads_per_core, _, _) = ctx.package_topology();
+                let cache_level = (entry.cpuid.eax >> AMD_CACHE_LEVEL_SHIFT) & AMD_CACHE_LEVEL_MASK;
+                let sharing = if cache_level <= 2 {
+                    (threads_per_core - 1).min(AMD_CACHE_SHARING_MASK)
+                } else {
+                    ctx.vcpu_count
+                        .saturating_sub(1)
+                        .min(AMD_CACHE_SHARING_MASK as usize) as u32
+                };
+                entry.cpuid.eax &= !(AMD_CACHE_SHARING_MASK << AMD_CACHE_SHARING_SHIFT);
+                entry.cpuid.eax |= sharing << AMD_CACHE_SHARING_SHIFT;
+            }
+        }
+        0x8000001E => {
+            if ctx.manufacturer == CpuManufacturer::Amd && !ctx.cpu_config.host_cpu_topology {
+                // AMD Extended APIC ID / Core ID / Node ID (single package, single node).
+                let (threads_per_core, thread_shift, _) = ctx.package_topology();
+                let core_id = ((ctx.vcpu_id as u32) >> thread_shift) & 0xff;
+                let threads_field = (threads_per_core - 1).min(0xff);
+                entry.cpuid.eax = ctx.vcpu_id as u32;
+                entry.cpuid.ebx = (threads_field << AMD_THREADS_PER_CORE_SHIFT) | core_id;
+                entry.cpuid.ecx = 0;
+                entry.cpuid.edx = 0;
             }
         }
         _ => (),
@@ -423,7 +493,7 @@ pub(crate) fn setup_cpuid(
     filter_cpuid(&mut cpuid, &ctx);
 
     if ctx.cpu_config.nested == NestedMode::On
-        && !nested_feature_available(&cpuid.cpu_id_entries, cpu_manufacturer())
+        && !nested_feature_available(&cpuid.cpu_id_entries, ctx.manufacturer)
     {
         return Err(Error::NestedVirtUnsupported);
     }
@@ -440,17 +510,21 @@ const INTEL_EBX: u32 = u32::from_le_bytes([b'G', b'e', b'n', b'u']);
 const INTEL_EDX: u32 = u32::from_le_bytes([b'i', b'n', b'e', b'I']);
 const INTEL_ECX: u32 = u32::from_le_bytes([b'n', b't', b'e', b'l']);
 
-pub fn cpu_manufacturer() -> CpuManufacturer {
+fn cpu_manufacturer_from_fn(cpuid: unsafe fn(u32) -> CpuidResult) -> CpuManufacturer {
     // SAFETY:
     // safe because MANUFACTURER_ID_FUNCTION is a well known cpuid function,
     // and we own the result value afterwards.
-    let result = unsafe { __cpuid(MANUFACTURER_ID_FUNCTION) };
+    let result = unsafe { cpuid(MANUFACTURER_ID_FUNCTION) };
     if result.ebx == AMD_EBX && result.edx == AMD_EDX && result.ecx == AMD_ECX {
         return CpuManufacturer::Amd;
     } else if result.ebx == INTEL_EBX && result.edx == INTEL_EDX && result.ecx == INTEL_ECX {
         return CpuManufacturer::Intel;
     }
     CpuManufacturer::Unknown
+}
+
+pub fn cpu_manufacturer() -> CpuManufacturer {
+    cpu_manufacturer_from_fn(__cpuid)
 }
 
 #[cfg(test)]
@@ -497,6 +571,7 @@ mod tests {
                 hybrid_type: None,
                 nested,
             },
+            manufacturer: CpuManufacturer::Unknown,
             cpuid_count: fake_cpuid_count,
             cpuid: fake_cpuid,
         }
@@ -681,25 +756,301 @@ mod tests {
         assert_eq!(leaf1.cpuid.ebx >> EBX_CPUID_SHIFT, 0);
     }
 
-    #[test]
-    fn filter_cpuid_adds_missing_0xb_core_subleaf() {
-        let ctx = CpuIdContext::new(
-            5,
-            8,
+    fn fake_amd_cpuid(function: u32) -> CpuidResult {
+        if function == MANUFACTURER_ID_FUNCTION {
+            CpuidResult {
+                eax: 0x10,
+                ebx: AMD_EBX,
+                ecx: AMD_ECX,
+                edx: AMD_EDX,
+            }
+        } else {
+            fake_cpuid(function)
+        }
+    }
+
+    fn fake_intel_cpuid(function: u32) -> CpuidResult {
+        if function == MANUFACTURER_ID_FUNCTION {
+            CpuidResult {
+                eax: 0x10,
+                ebx: INTEL_EBX,
+                ecx: INTEL_ECX,
+                edx: INTEL_EDX,
+            }
+        } else {
+            fake_cpuid(function)
+        }
+    }
+
+    fn topo_ctx(
+        cpuid_fn: unsafe fn(u32) -> CpuidResult,
+        vcpu_id: usize,
+        vcpu_count: usize,
+        no_smt: bool,
+        host_cpu_topology: bool,
+    ) -> CpuIdContext {
+        CpuIdContext::new(
+            vcpu_id,
+            vcpu_count,
             None,
             CpuConfigX86_64 {
                 force_calibrated_tsc_leaf: false,
-                host_cpu_topology: false,
+                host_cpu_topology,
                 enable_hwp: false,
-                no_smt: true,
+                no_smt,
                 itmt: false,
                 hybrid_type: None,
                 nested: NestedMode::Off,
             },
             false,
             fake_cpuid_count,
-            fake_cpuid,
+            cpuid_fn,
+        )
+    }
+
+    #[test]
+    fn amd_topology_single_package_no_smt() {
+        let ctx = topo_ctx(fake_amd_cpuid, 5, 8, true, false);
+
+        let mut ext1 = ecx_entry(0x80000001, 1 << 22);
+        adjust_cpuid(&mut ext1, &ctx);
+        assert_ne!(ext1.cpuid.ecx & (1 << ECX_CMP_LEGACY_SHIFT), 0);
+        assert_ne!(ext1.cpuid.ecx & (1 << 22), 0);
+
+        let mut ext8 = CpuIdEntry {
+            function: 0x80000008,
+            index: 0,
+            flags: 0,
+            cpuid: CpuidResult {
+                eax: 0x0030_3030,
+                ebx: 0x0308_d205,
+                ecx: 0x0000_701f,
+                edx: 0,
+            },
+        };
+        adjust_cpuid(&mut ext8, &ctx);
+        assert_eq!(ext8.cpuid.eax, 0x0030_3030);
+        assert_eq!(ext8.cpuid.ebx, 0x0308_d205);
+        assert_eq!(ext8.cpuid.ecx, (3 << 12) | 7);
+
+        let mut ext1e = CpuIdEntry {
+            function: 0x8000001E,
+            index: 0,
+            flags: 0,
+            cpuid: CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        adjust_cpuid(&mut ext1e, &ctx);
+        assert_eq!(ext1e.cpuid.eax, 5);
+        assert_eq!(ext1e.cpuid.ebx, 5); // ThreadsPerCore=0 (1 thread/core), CoreId=5
+        assert_eq!(ext1e.cpuid.ecx, 0); // NodesPerProcessor=0 (1 node/pkg), NodeId=0
+        assert_eq!(ext1e.cpuid.edx, 0);
+    }
+
+    #[test]
+    fn amd_topology_single_package_smt() {
+        let ctx = topo_ctx(fake_amd_cpuid, 5, 8, false, false);
+
+        let mut ext8 = ecx_entry(0x80000008, 0x0000_701f);
+        adjust_cpuid(&mut ext8, &ctx);
+        assert_eq!(ext8.cpuid.ecx, (3 << 12) | 7);
+
+        let mut ext1e = ecx_entry(0x8000001E, 0);
+        adjust_cpuid(&mut ext1e, &ctx);
+        assert_eq!(ext1e.cpuid.eax, 5);
+        assert_eq!(ext1e.cpuid.ebx, (1 << 8) | 2); // 2 threads/core, CoreId=2
+        assert_eq!(ext1e.cpuid.ecx, 0);
+        assert_eq!(ext1e.cpuid.edx, 0);
+    }
+
+    #[test]
+    fn amd_topology_odd_vcpu_count_smt() {
+        let ctx = topo_ctx(fake_amd_cpuid, 2, 3, false, false);
+
+        let mut ext8 = ecx_entry(0x80000008, 0x0000_701f);
+        adjust_cpuid(&mut ext8, &ctx);
+        assert_eq!(ext8.cpuid.ecx, (2 << 12) | 2);
+
+        let mut ext1e = ecx_entry(0x8000001E, 0);
+        adjust_cpuid(&mut ext1e, &ctx);
+        assert_eq!(ext1e.cpuid.eax, 2);
+        assert_eq!(ext1e.cpuid.ebx, 2 << 8); // 3 threads/core, CoreId=0
+        assert_eq!(ext1e.cpuid.ecx, 0);
+    }
+
+    #[test]
+    fn amd_topology_single_vcpu_and_cache_clamp() {
+        let ctx = topo_ctx(fake_amd_cpuid, 0, 1, true, false);
+
+        let mut ext1 = ecx_entry(0x80000001, 1 << ECX_CMP_LEGACY_SHIFT);
+        adjust_cpuid(&mut ext1, &ctx);
+        assert_eq!(ext1.cpuid.ecx & (1 << ECX_CMP_LEGACY_SHIFT), 0);
+
+        let mut ext8 = ecx_entry(0x80000008, 0x0000_701f);
+        adjust_cpuid(&mut ext8, &ctx);
+        assert_eq!(ext8.cpuid.ecx, 0);
+
+        // L3 cache entry reporting 8 sharing threads (7 in bits [25:14]) should clamp to 0 for 1 vCPU.
+        let mut ext1d = CpuIdEntry {
+            function: 0x8000001D,
+            index: 3,
+            flags: 1,
+            cpuid: CpuidResult {
+                eax: 0x0001_c163,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        adjust_cpuid(&mut ext1d, &ctx);
+        assert_eq!(
+            (ext1d.cpuid.eax >> AMD_CACHE_SHARING_SHIFT) & AMD_CACHE_SHARING_MASK,
+            0
         );
+        assert_eq!(ext1d.cpuid.eax & 0x3fff, 0x0163);
+    }
+
+    #[test]
+    fn amd_cache_topology_matches_core_and_package_width() {
+        let adjust_sharing = |ctx: &CpuIdContext, index: u32, eax: u32| -> (u32, u32) {
+            let mut entry = CpuIdEntry {
+                function: 0x8000001D,
+                index,
+                flags: 1,
+                cpuid: CpuidResult {
+                    eax,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            };
+            adjust_cpuid(&mut entry, ctx);
+            (
+                (entry.cpuid.eax >> AMD_CACHE_SHARING_SHIFT) & AMD_CACHE_SHARING_MASK,
+                entry.cpuid.eax & 0x3fff,
+            )
+        };
+
+        // 8 vCPU --no-smt (threads_per_core=1, pkg_shift=3): L1/L2 -> 0, L3 (16 threads) -> 7.
+        let no_smt_8 = topo_ctx(fake_amd_cpuid, 0, 8, true, false);
+        assert_eq!(adjust_sharing(&no_smt_8, 0, 0x0000_4121), (0, 0x0121));
+        assert_eq!(adjust_sharing(&no_smt_8, 1, 0x0000_4122), (0, 0x0122));
+        assert_eq!(adjust_sharing(&no_smt_8, 2, 0x0000_4143), (0, 0x0143));
+        assert_eq!(adjust_sharing(&no_smt_8, 3, 0x0003_c163), (7, 0x0163));
+
+        // 3 vCPU SMT (threads_per_core=3): L1/L2 -> 2, L3 -> 2 (clamped to package size).
+        let smt_3 = topo_ctx(fake_amd_cpuid, 0, 3, false, false);
+        assert_eq!(adjust_sharing(&smt_3, 0, 0x0000_4121), (2, 0x0121));
+        assert_eq!(adjust_sharing(&smt_3, 1, 0x0000_4122), (2, 0x0122));
+        assert_eq!(adjust_sharing(&smt_3, 2, 0x0000_4143), (2, 0x0143));
+        assert_eq!(adjust_sharing(&smt_3, 3, 0x0003_c163), (2, 0x0163));
+
+        // 6 vCPU --no-smt (non-power-of-two): L1/L2 -> 0, L3 (16 threads) -> 5 (not 7).
+        let no_smt_6 = topo_ctx(fake_amd_cpuid, 0, 6, true, false);
+        assert_eq!(adjust_sharing(&no_smt_6, 0, 0x0000_4121), (0, 0x0121));
+        assert_eq!(adjust_sharing(&no_smt_6, 3, 0x0003_c163), (5, 0x0163));
+
+        // 9 vCPU SMT on an 8-thread CCX host (e.g. Zen 2): L3 must not shrink below L1/L2 (8).
+        let smt_9 = topo_ctx(fake_amd_cpuid, 0, 9, false, false);
+        assert_eq!(adjust_sharing(&smt_9, 0, 0x0000_4121), (8, 0x0121));
+        assert_eq!(adjust_sharing(&smt_9, 2, 0x0000_4143), (8, 0x0143));
+        assert_eq!(adjust_sharing(&smt_9, 3, 0x0001_c163), (8, 0x0163));
+
+        // 8 vCPU SMT (threads_per_core=2, pkg_shift=3): L1/L2 stay 1, L3 -> 7.
+        let smt_8 = topo_ctx(fake_amd_cpuid, 0, 8, false, false);
+        assert_eq!(adjust_sharing(&smt_8, 0, 0x0000_4121), (1, 0x0121));
+        assert_eq!(adjust_sharing(&smt_8, 1, 0x0000_4122), (1, 0x0122));
+        assert_eq!(adjust_sharing(&smt_8, 2, 0x0000_4143), (1, 0x0143));
+        assert_eq!(adjust_sharing(&smt_8, 3, 0x0003_c163), (7, 0x0163));
+
+        // 0x80000008 ECX preserves PerfTscSize (bits [17:16]).
+        let mut ext8_perftsc = ecx_entry(0x80000008, 0x0002_701f);
+        adjust_cpuid(&mut ext8_perftsc, &no_smt_8);
+        assert_eq!(ext8_perftsc.cpuid.ecx, 0x0002_3007);
+    }
+
+    #[test]
+    fn amd_l3_cache_sharing_is_uniform_across_asymmetric_host_ccxs() {
+        let adjust_l3 = |ctx: &CpuIdContext, host_sharing: u32| -> (u32, u32) {
+            let mut entry = CpuIdEntry {
+                function: 0x8000001D,
+                index: 3,
+                flags: 1,
+                cpuid: CpuidResult {
+                    eax: (host_sharing << AMD_CACHE_SHARING_SHIFT) | 0x0163,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            };
+            adjust_cpuid(&mut entry, ctx);
+            (
+                (entry.cpuid.eax >> AMD_CACHE_SHARING_SHIFT) & AMD_CACHE_SHARING_MASK,
+                entry.cpuid.eax & 0x3fff,
+            )
+        };
+
+        // Simulate asymmetric-CCX host inputs (e.g. Zen 5 CCX0 = 8 threads / sharing 7,
+        // Zen 5c CCX1 = 16 threads / sharing 15): all vCPUs in a synthesized package must
+        // advertise the same guest package width regardless of which host CCX ran setup_cpuid.
+        for (vcpu_count, no_smt, expected_sharing) in [
+            (12, false, 11),
+            (16, false, 15),
+            (24, false, 23),
+            (24, true, 23),
+        ] {
+            let vcpu_a = topo_ctx(fake_amd_cpuid, 10, vcpu_count, no_smt, false);
+            let vcpu_b = topo_ctx(fake_amd_cpuid, 11, vcpu_count, no_smt, false);
+            assert_eq!(adjust_l3(&vcpu_a, 7), (expected_sharing, 0x0163));
+            assert_eq!(adjust_l3(&vcpu_b, 15), (expected_sharing, 0x0163));
+        }
+
+        // Null cache terminator (CacheType == 0) must remain untouched.
+        let ctx = topo_ctx(fake_amd_cpuid, 0, 16, false, false);
+        let mut terminator = CpuIdEntry {
+            function: 0x8000001D,
+            index: 4,
+            flags: 1,
+            cpuid: CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        adjust_cpuid(&mut terminator, &ctx);
+        assert_eq!(terminator.cpuid.eax, 0);
+
+        // --host-cpu-topology preserves host per-CCX L3 sharing widths untouched.
+        let host_ctx = topo_ctx(fake_amd_cpuid, 0, 24, false, true);
+        assert_eq!(adjust_l3(&host_ctx, 7), (7, 0x0163));
+        assert_eq!(adjust_l3(&host_ctx, 15), (15, 0x0163));
+    }
+
+    #[test]
+    fn amd_topology_respects_host_cpu_topology_and_intel_untouched() {
+        let amd_host = topo_ctx(fake_amd_cpuid, 5, 8, true, true);
+        let mut ext8 = ecx_entry(0x80000008, 0x0000_701f);
+        adjust_cpuid(&mut ext8, &amd_host);
+        assert_eq!(ext8.cpuid.ecx, 0x0000_701f);
+
+        let intel = topo_ctx(fake_intel_cpuid, 5, 8, true, false);
+        let mut intel_ext8 = ecx_entry(0x80000008, 0x1234);
+        adjust_cpuid(&mut intel_ext8, &intel);
+        assert_eq!(intel_ext8.cpuid.ecx, 0x1234);
+
+        let mut intel_ext1e = ecx_entry(0x8000001E, 0x5678);
+        adjust_cpuid(&mut intel_ext1e, &intel);
+        assert_eq!(intel_ext1e.cpuid.ecx, 0x5678);
+    }
+
+    #[test]
+    fn filter_cpuid_adds_missing_0xb_core_subleaf() {
+        let ctx = topo_ctx(fake_amd_cpuid, 5, 8, true, false);
         let mut cpuid = hypervisor::CpuId::new(4);
         cpuid.cpu_id_entries.push(CpuIdEntry {
             function: 0xB,

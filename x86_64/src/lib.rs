@@ -459,7 +459,7 @@ const PROTECTED_VM_FW_MAX_SIZE: u64 = 0x40_0000;
 // Load the pVM firmware just below 2 GB to allow use of `-mcmodel=small`.
 const PROTECTED_VM_FW_START: u64 = 0x8000_0000 - PROTECTED_VM_FW_MAX_SIZE;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuManufacturer {
     Intel,
     Amd,
