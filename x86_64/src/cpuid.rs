@@ -189,6 +189,8 @@ pub fn adjust_cpuid(entry: &mut CpuIdEntry, ctx: &CpuIdContext) {
                 // processor in the package and software should assume only a
                 // single APIC ID is reserved.
                 entry.cpuid.edx |= 1 << EDX_HTT_SHIFT;
+            } else {
+                entry.cpuid.edx &= !(1 << EDX_HTT_SHIFT);
             }
         }
         2 | // Cache and TLB Descriptor information
@@ -568,5 +570,41 @@ mod tests {
         let none = [ecx_entry(VMX_LEAF, 0), ecx_entry(SVM_LEAF, 0)];
         assert!(!nested_feature_available(&none, CpuManufacturer::Intel));
         assert!(!nested_feature_available(&none, CpuManufacturer::Amd));
+    }
+
+    #[test]
+    fn leaf1_clears_htt_for_single_vcpu() {
+        let ctx = CpuIdContext::new(
+            0,
+            1,
+            None,
+            CpuConfigX86_64 {
+                force_calibrated_tsc_leaf: false,
+                host_cpu_topology: false,
+                enable_hwp: false,
+                no_smt: true,
+                itmt: false,
+                hybrid_type: None,
+                nested: NestedMode::Off,
+            },
+            false,
+            fake_cpuid_count,
+            fake_cpuid,
+        );
+        let mut leaf1 = CpuIdEntry {
+            function: 1,
+            index: 0,
+            flags: 0,
+            cpuid: CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 1 << EDX_HTT_SHIFT,
+            },
+        };
+        adjust_cpuid(&mut leaf1, &ctx);
+        assert_eq!(leaf1.cpuid.edx & (1 << EDX_HTT_SHIFT), 0);
+        assert_eq!((leaf1.cpuid.ebx >> EBX_CPU_COUNT_SHIFT) & 0xff, 0);
+        assert_eq!(leaf1.cpuid.ebx >> EBX_CPUID_SHIFT, 0);
     }
 }
