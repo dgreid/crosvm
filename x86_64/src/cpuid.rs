@@ -184,7 +184,7 @@ pub fn adjust_cpuid(entry: &mut CpuIdEntry, ctx: &CpuIdContext) {
                 | (EBX_CLFLUSH_CACHELINE << EBX_CLFLUSH_SIZE_SHIFT);
             if ctx.vcpu_count > 1 {
                 // This field is only valid if CPUID.1.EDX.HTT[bit 28]= 1.
-                entry.cpuid.ebx |= (ctx.vcpu_count as u32) << EBX_CPU_COUNT_SHIFT;
+                entry.cpuid.ebx |= (ctx.vcpu_count.min(0xff) as u32) << EBX_CPU_COUNT_SHIFT;
                 // A value of 0 for HTT indicates there is only a single logical
                 // processor in the package and software should assume only a
                 // single APIC ID is reserved.
@@ -605,6 +605,43 @@ mod tests {
         adjust_cpuid(&mut leaf1, &ctx);
         assert_eq!(leaf1.cpuid.edx & (1 << EDX_HTT_SHIFT), 0);
         assert_eq!((leaf1.cpuid.ebx >> EBX_CPU_COUNT_SHIFT) & 0xff, 0);
+        assert_eq!(leaf1.cpuid.ebx >> EBX_CPUID_SHIFT, 0);
+    }
+
+    #[test]
+    fn leaf1_clamps_logical_processor_count() {
+        let ctx = CpuIdContext::new(
+            0,
+            256,
+            None,
+            CpuConfigX86_64 {
+                force_calibrated_tsc_leaf: false,
+                host_cpu_topology: false,
+                enable_hwp: false,
+                no_smt: true,
+                itmt: false,
+                hybrid_type: None,
+                nested: NestedMode::Off,
+            },
+            false,
+            fake_cpuid_count,
+            fake_cpuid,
+        );
+        let mut leaf1 = CpuIdEntry {
+            function: 1,
+            index: 0,
+            flags: 0,
+            cpuid: CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        adjust_cpuid(&mut leaf1, &ctx);
+        assert_ne!(leaf1.cpuid.edx & (1 << EDX_HTT_SHIFT), 0);
+        assert_eq!((leaf1.cpuid.ebx >> EBX_CPU_COUNT_SHIFT) & 0xff, 0xff);
+        // LogicalProcessorCount must not overflow into LocalApicId (EBX[31:24]).
         assert_eq!(leaf1.cpuid.ebx >> EBX_CPUID_SHIFT, 0);
     }
 }
